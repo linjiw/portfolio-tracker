@@ -1,7 +1,52 @@
 """Describe repeat trading decisions using only closes available before each trade."""
+import datetime as dt
 from collections import defaultdict
 from math import isfinite
 from statistics import median
+
+from scripts.us_equity_sessions import market_session
+
+
+# Rank five-session opportunity cost only after repeated adverse trade dates.
+WARNING_RULE = {"minDates": 8, "minNonOverlapping": 3, "minMedianCostPp": 0.5}
+
+
+def _worst_repeats(groups):
+    worst = {}
+    for (side, regime, relative), events in sorted(groups.items()):
+        dates = defaultdict(list)
+        for e in events:
+            if e["excess"] is not None:
+                dates[e["date"]].append(e)
+        if len(dates) < WARNING_RULE["minDates"]:
+            continue
+        days = []
+        independent = []
+        next_start = ""
+        for date, trades in sorted(dates.items()):
+            # A buy trails when the stock lags SPY. A sale misses upside when it leads SPY.
+            cost = median(t["excess"] for t in trades) * (-1 if side == "BUY" else 1)
+            exit_date = trades[0]["exit"]
+            days.append({"date": date, "exit": exit_date, "costPp": round(cost, 3),
+                         "trades": sorted(trades, key=lambda t: t["symbol"])})
+            if date >= next_start:
+                independent.append(cost)
+                next_start = exit_date
+        midpoint = median(day["costPp"] for day in days)
+        adverse = sum(day["costPp"] > 0 for day in days)
+        if (midpoint < WARNING_RULE["minMedianCostPp"] or 2 * adverse <= len(days)
+                or len(independent) < WARNING_RULE["minNonOverlapping"]):
+            continue
+        # Outcomes first, then date coverage, then the stable alphabetical setup order.
+        previous = worst.get(side)
+        if previous and (midpoint, len(days)) <= (previous["medianCostPp"], previous["dateCount"]):
+            continue
+        worst[side] = {"market": regime, "relative": relative, "side": side, "medianCostPp": midpoint,
+                       "dateCount": len(days), "adverseDates": adverse, "nonOverlapping": len(independent),
+                       "nonOverlappingMedianPp": round(median(independent), 3),
+                       "classifiedCount": len(events), "measuredCount": sum(len(rows) for rows in dates.values()),
+                       "evidence": list(reversed(days))}
+    return worst
 
 
 def _close(series, day):
@@ -47,7 +92,7 @@ def build_decision_replay(stocks, prices, as_of):
         if symbol == "SPY":
             continue
         quotes = prices.get(symbol) or {}
-        if stock.get("held") and days and days[-1] == as_of:
+        if (stock.get("held") or stock.get("txns")) and days and days[-1] == as_of:
             current[symbol] = _context(quotes, market, days, len(days) - 1)
         days_traded = defaultdict(set)
         for trade in stock.get("txns", []):
@@ -78,7 +123,8 @@ def build_decision_replay(stocks, prices, as_of):
             if stock_move is None or market_move is None:
                 counts["missingExit"] += 1
                 continue
-            event.update(exit=end, excess=round(stock_move - market_move, 3))
+            event.update(exit=end, stock5=round(stock_move, 3), spy5=round(market_move, 3),
+                         excess=round(stock_move - market_move, 3))
             counts["matured"] += 1
 
     patterns = []
@@ -95,5 +141,12 @@ def build_decision_replay(stocks, prices, as_of):
                          "medianExcess": round(median(values), 2) if len(values) >= 3 else None,
                          "examples": events[:3]})
     patterns.sort(key=lambda p: (-p["dates"], -p["count"], p["side"], p["market"], p["relative"]))
-    return {"asOf": as_of, "benchmark": "SPY", "benchmarkAsOf": max((d for d in days if _close(market, d)), default=None),
-            "counts": counts, "current": current, "patterns": patterns}
+    day = dt.date.fromisoformat(as_of)
+    session = market_session(day)
+    next_day = day + dt.timedelta(days=1)
+    while not (following := market_session(next_day))["open"]:
+        next_day += dt.timedelta(days=1)
+    return {"warningFrom": session.get("closeAt"), "warningUntil": following["closeAt"],
+            "asOf": as_of, "benchmark": "SPY", "benchmarkAsOf": max((d for d in days if _close(market, d)), default=None),
+            "counts": counts, "current": current, "patterns": patterns,
+            "warningRule": WARNING_RULE.copy(), "worstRepeats": _worst_repeats(groups)}

@@ -4891,6 +4891,11 @@ body[data-view="stock"] .account-rollup,body[data-view="ov"]:not([data-tool="sco
 .replay-detail{border-top:1px solid var(--hair);margin-top:6px}
 .replay-detail>summary{padding:10px 0 0;cursor:pointer;color:var(--mut);font-size:var(--t-sm)}
 .replay-detail p{line-height:1.65}
+.repeat-warning{align-items:center;border-left:3px solid var(--amber-line);border-radius:4px;padding:12px;background:var(--bg2)}
+.repeat-warning strong{color:var(--accent)}
+.repeat-proof{flex:1 0 100%;min-width:0}
+.repeat-history summary{line-height:1.55}
+.repeat-history table small,.repeat-proof table small{font-weight:400;color:var(--mut)}
 @media(max-width:650px){.account-rollup{width:calc(100% - 24px)}.replay-grid{grid-template-columns:1fr;gap:0;margin:12px 0;padding:0}.replay-grid section{display:grid;grid-template-columns:1fr auto;align-items:baseline;padding:10px 0}.replay-grid section+section{border-left:0;padding-left:0;border-top:1px solid var(--hair)}.replay-grid p{grid-column:1/-1}.replay-controls select{min-height:44px}.replay-detail>summary{min-height:44px}}
 </style>
 </head>
@@ -5794,9 +5799,61 @@ function replayMethod(model){
  const n=model.counts;
  return `<p class="note">历史分类只使用交易日前已收盘的价格。SPY 近 20 个交易日涨跌达到 ±2% 算上行或下行，标的近 5 日相对 SPY 相差至少 3 个百分点算跑赢或跑输。随后表现从交易日收盘算起，买入和卖出均展示标的自身的相对涨跌。相同日期先取中位数，再按日期取中位数。至少三个已观察日期才显示结果。窗口可能重叠。</p><p class="note">${n.decisions} 个标的交易日中，${n.classified} 个有完整交易前情境，${n.matured} 个已取得随后价格。双向成交 ${n.twoSided}，缺交易前价格 ${n.missingContext}，待到期 ${n.waiting}，缺到期价格 ${n.missingExit}。范围为自主股票与 ETF 交易，SPY 为对照。</p>`;
 }
+function repeatLabel(w){
+ const strength={leading:'标的领先 SPY',lagging:'标的落后于 SPY',inline:'标的与 SPY 同步'};
+ return `市场${replayMarkets[w.market]}、${strength[w.relative]}时${replaySide[w.side]}`;
+}
+function repeatEffect(w){
+ const size=Math.abs(w.medianCostPp).toFixed(2);
+ return w.side==='BUY'?`买入标的随后跑输 SPY ${size} 个百分点`:`卖出标的随后跑赢 SPY ${size} 个百分点`;
+}
+function repeatEvidence(model,w){
+ const rule=model.warningRule;
+ const rows=w.evidence.map(d=>'<tbody>'+d.trades.map((t,i)=>`<tr>${i===0?`<th scope="rowgroup" rowspan="${d.trades.length}">${esc(d.date)}<br><small>→ ${esc(d.exit)}</small></th>`:''}<td>${esc(t.symbol)}</td><td>${pct(t.stock5)}</td><td>${pct(t.spy5)}</td><td>${ppf(t.excess)}</td>${i===0?`<td rowspan="${d.trades.length}">${ppf(d.costPp)}</td>`:''}</tr>`).join('')+'</tbody>').join('');
+ return `<p class="note">${w.adverseDates} / ${w.dateCount} 个交易日对该动作不利。共 ${w.classifiedCount} 次同类决定，${w.measuredCount} 次有完整的五日收盘价。从最早日期依次选取不重叠窗口，共 ${w.nonOverlapping} 个，中位机会成本为 ${ppf(w.nonOverlappingMedianPp)}。</p>
+ <div class="scroll"><table><thead><tr><th>交易日 → 观察截止</th><th>标的</th><th>标的 5 日</th><th>SPY 5 日</th><th>标的减 SPY</th><th>当日机会成本</th></tr></thead>${rows}</table></div>
+ <p class="note">正机会成本表示${w.side==='BUY'?'同期买入 SPY 的涨幅更高':'继续持有原标的的涨幅高于改持 SPY'}。同日多笔先取中位数，再取各日期中位数。对照假设在收盘时调整，实际成交价、仓位、税费和卖款去向均未纳入。</p>
+ <p class="note">每个方向只选中位机会成本最高的一组。入选至少需 ${rule.minDates} 个已观察日期、${rule.minNonOverlapping} 个不重叠窗口，过半日期对该动作不利，且中位机会成本至少 ${rule.minMedianCostPp} 个百分点。排名来自这段历史，未经样本外验证。</p>`;
+}
+function repeatPricesReady(model,c,now=Date.now()){
+ return c?.through===model.asOf&&model.benchmarkAsOf===model.asOf&&S.priceAsOf===model.asOf&&S.fetchOK!==false&&!S.fetchStale&&now>=Date.parse(model.warningFrom)&&now<Date.parse(model.warningUntil);
+}
+function verifiedRepeat(model,symbol,side,context){
+ const w=model.worstRepeats?.[side];
+ if(!w||!repeatPricesReady(model,context)||w.market!==context.market||w.relative!==context.relative)return null;
+ return side==='SELL'&&!findStock(symbol)?.held?null:w;
+}
+function repeatDisclosure(w,summary,kind){
+ return `<details class="replay-detail ${kind}" data-repeat-side="${esc(w.side)}" ontoggle="mountRepeatEvidence(this)"><summary>${esc(summary)}</summary><div></div></details>`;
+}
+function mountRepeatEvidence(el){
+ const target=el.lastElementChild;
+ if(!el.open||target.hasChildNodes())return;
+ const model=DATA.behavior.decisionReplay;
+ target.innerHTML=repeatEvidence(model,model.worstRepeats[el.dataset.repeatSide]);
+ fixThScope(target);
+}
+function historicalRepeats(model){
+ if(!model?.warningRule)return '<p class="note">更新交易回放后可查看历史对照。</p>';
+ return ['BUY','SELL'].map(side=>{
+  const w=model.worstRepeats[side];
+  if(!w)return `<p class="note">${replaySide[side]} · 暂无达到样本与机会成本门槛的情境。</p>`;
+  return repeatDisclosure(w,`${repeatLabel(w)} · 中位机会成本 ${w.medianCostPp.toFixed(2)} 个百分点 · ${w.adverseDates}/${w.dateCount} 日不利`,'repeat-history');
+ }).join('');
+}
+function expireRepeat(){
+ const model=DATA.behavior?.decisionReplay;
+ if(!model||Date.now()<Date.parse(model.warningUntil))return;
+ document.querySelectorAll('.decision-replay').forEach(card=>{
+  if(card.querySelector('.repeat-warning'))replayChange(card.querySelector('[data-field="side"]'));
+ });
+}
+
 function replayChange(control){
  const card=control.closest('.decision-replay');
  replaySelection={symbol:card.querySelector('[data-field="symbol"]').value,side:card.querySelector('[data-field="side"]').value};
+ card.querySelector('[data-field="side"] option[value="SELL"]').disabled=!findStock(replaySelection.symbol)?.held;
+ card.querySelectorAll('option[data-closed]').forEach(o=>o.disabled=replaySelection.side==='SELL');
  const body=card.querySelector('.replay-body');
  body.innerHTML=replayBody(DATA.behavior.decisionReplay,replaySelection.symbol,replaySelection.side);
 }
@@ -5807,27 +5864,35 @@ function replayBody(model,symbol,side){
  const micro=Number.isFinite(margin)&&!(f.staleSourceCaches||[]).length&&stock?.assetClass==='个股'
   ?`营业利润率（TTM）${pct(margin*100)} · 财务资料截至 ${esc(fin.asOfDate||'—')}`:'';
  const entry=journalEntry(symbol)||{},recorded=entry.planStop!=null&&entry.planStop!==''?`日志中的失效价 ${esc(entry.planStop)}`:'';
+ const warning=verifiedRepeat(model,symbol,side,c);
  const lesson=match?.medianExcess!=null?ppf(match.medianExcess):(c?'样本不足':'暂无可比情境');
  const isFund=stock&&['宽基指数ETF','主题ETF','杠杆','商品','目标日期基金','基金','ETF'].includes(stock.assetClass);
- const question=!c?'当前缺少同日收盘价。先核对行情，再记录判断。':isFund?(side==='SELL'?'减仓后，你希望减少哪一类敞口？其他持仓还承担多少相同风险？':'增加这只基金后，已有持仓里有多少相同的行业或指数敞口？'):side==='SELL'?'如果没有这笔持仓，今天哪项证据会改变你对它的估值？':c.relative==='leading'?'如果接下来股价不再跑赢大盘，哪项经营证据仍支持买入？':c.relative==='lagging'?'哪项经营证据支持加仓？什么变化会让这次判断失效？':'这次买入依赖大盘上涨，还是公司自身的经营变化？';
+ const question=warning?(side==='BUY'?'哪项证据足以支持你在这个情境下买入？':'这次卖出要减少的具体风险是什么？'):!c?'当前缺少同日收盘价。先核对行情，再记录判断。':model.warningRule&&!repeatPricesReady(model,c)?'用于匹配的行情尚未就绪或已过期，刷新收盘数据后再复核。':isFund?(side==='SELL'?'减仓后，你希望减少哪一类敞口？其他持仓还承担多少相同风险？':'增加这只基金后，已有持仓里有多少相同的行业或指数敞口？'):side==='SELL'?'如果没有这笔持仓，今天哪项证据会改变你对它的估值？':c.relative==='leading'?'如果接下来股价不再跑赢大盘，哪项经营证据仍支持买入？':c.relative==='lagging'?'哪项经营证据支持加仓？什么变化会让这次判断失效？':'这次买入依赖大盘上涨，还是公司自身的经营变化？';
  return `<div class="replay-grid"><section><h3>市场环境</h3><strong>${c?esc(replayMarkets[c.market]):'缺少行情'}</strong><p>SPY · 近 20 日 ${c?pct(c.market20):'—'}</p></section><section><h3>${esc(symbol)} 相对走势</h3><strong>${c?ppf(c.excess5):'—'}</strong><p>近 5 日 · 标的 ${c?pct(c.stock5):'—'} / SPY ${c?pct(c.market5):'—'}</p>${micro?`<p>${micro}</p>`:(isFund?`<p>敞口类型 · ${esc(stock.assetClass)}</p>`:'')}</section><section><h3>你在同类情境${esc(replaySide[side])}后</h3><strong>${lesson}</strong><p>${match?.evaluatedDates??0} 个已观察日期 · 随后 5 日相对 SPY 中位数</p></section></div>
- <div class="replay-question"><div><strong>下决定前</strong><p>${esc(question)}</p>${recorded?`<small>${recorded}</small>`:''}</div><button type="button" class="text-action" data-symbol="${esc(symbol)}" onclick="stockGo(this.dataset.symbol,'journal')">${entry.updatedAt?'查看交易计划':'写下交易计划'} →</button></div>
- <details class="replay-detail"><summary>历史交易与计算口径</summary>${replayLessons(model,match)}${replayMethod(model)}</details>`;
+ <div class="replay-question${warning?' repeat-warning':''}"><div><strong>${warning?'交易前提醒 · '+esc(repeatLabel(warning)):'下决定前'}</strong>
+ ${warning?`<p>${esc(repeatEffect(warning))}（5 日中位数）。${warning.adverseDates}/${warning.dateCount} 个日期出现这个方向。</p>`:''}<p>${esc(question)}</p>${recorded?`<small>${recorded}</small>`:''}</div><button type="button" class="text-action" data-symbol="${esc(symbol)}" onclick="stockGo(this.dataset.symbol,'journal')">${entry.updatedAt?'查看交易计划':'写下交易计划'} →</button>${warning?repeatDisclosure(warning,'查看这条提醒的逐笔证据','repeat-proof'):''}</div>
+ <details class="replay-detail"><summary>历史对照与计算口径</summary>${historicalRepeats(model)}<h3>当前情境的最近交易</h3>${replayLessons(model,match)}${replayMethod(model)}</details>`;
 }
 function decisionReplayCard(){
  const model=DATA.behavior?.decisionReplay;
  if(!model)return '<section class="card"><h2 class="t">交易前复核</h2><p class="note">重新生成仪表盘后，这里会显示历史交易的市场情境。</p></section>';
  const held=stocks.filter(s=>s.held&&s.sym!==model.benchmark).sort((a,b)=>(b.value||0)-(a.value||0));
- if(!held.length)return '';
- if(!held.some(s=>s.sym===replaySelection.symbol))replaySelection.symbol=(held.find(s=>model.current[s.sym])||held[0]).sym;
+ const closed=stocks.filter(s=>!s.held&&model.current[s.sym]).sort((a,b)=>a.sym.localeCompare(b.sym));
+ if(!held.length&&!closed.length)return '';
+ if(![...held,...closed].some(s=>s.sym===replaySelection.symbol))replaySelection.symbol=(held.find(s=>model.current[s.sym])||held[0]||closed[0]).sym;
+ if(!findStock(replaySelection.symbol)?.held)replaySelection.side='BUY';
  const {symbol,side}=replaySelection;
- return `<section class="card decision-replay"><div class="replay-head"><div><h2 class="t">交易前复核</h2><span class="note">价格截点 ${esc(model.asOf)}</span></div><div class="replay-controls"><label>标的<select data-field="symbol" onchange="replayChange(this)">${held.map(s=>`<option value="${esc(s.sym)}"${s.sym===symbol?' selected':''}>${esc(s.sym)}</option>`).join('')}</select></label><label>拟做动作<select data-field="side" onchange="replayChange(this)"><option value="BUY"${side==='BUY'?' selected':''}>买入</option><option value="SELL"${side==='SELL'?' selected':''}>卖出</option></select></label></div></div><div class="replay-body" aria-live="polite">${replayBody(model,symbol,side)}</div></section>`;
+ return `<section class="card decision-replay"><div class="replay-head"><div><h2 class="t">交易前复核</h2><span class="note">价格截点 ${esc(model.asOf)}</span></div><div class="replay-controls"><label>标的<select data-field="symbol" onchange="replayChange(this)">${held.map(s=>`<option value="${esc(s.sym)}"${s.sym===symbol?' selected':''}>${esc(s.sym)}</option>`).join('')}${closed.length?`<optgroup label="曾交易 · 可复核买入">${closed.map(s=>`<option data-closed value="${esc(s.sym)}"${s.sym===symbol?' selected':''}${side==='SELL'?' disabled':''}>${esc(s.sym)}</option>`).join('')}</optgroup>`:''}</select></label><label>拟做动作<select data-field="side" onchange="replayChange(this)"><option value="BUY"${side==='BUY'?' selected':''}>买入</option><option value="SELL"${side==='SELL'?' selected':''}${findStock(symbol)?.held?'':' disabled'}>卖出</option></select></label></div></div><div class="replay-body" aria-live="polite">${replayBody(model,symbol,side)}</div></section>`;
 }
 function recurringDecisionCard(){
- const model=DATA.behavior?.decisionReplay,pattern=model?.patterns?.[0];
- if(!pattern)return '';
- return `<section class="card"><div class="dh"><h2 class="t">最常重复的决定</h2><button class="text-action" type="button" onclick="ovGo('score')">交易前复核 →</button></div><p>市场${esc(replayMarkets[pattern.market])}、标的${esc(replayStrength[pattern.relative])}大盘时${esc(replaySide[pattern.side])}。</p>${replayLessons(model,pattern)}<details class="replay-detail"><summary>样本范围</summary>${replayMethod(model)}</details></section>`;
+ const model=DATA.behavior?.decisionReplay;
+ if(!model)return '';
+ return `<section class="card"><div class="dh"><h2 class="t">历史上机会成本最高的决定</h2><button class="text-action" type="button" onclick="ovGo('score')">交易前复核 →</button></div>${historicalRepeats(model)}<details class="replay-detail"><summary>样本范围</summary>${replayMethod(model)}</details></section>`;
 }
+
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)expireRepeat();});
+const repeatExpiryMs=Date.parse(DATA.behavior?.decisionReplay?.warningUntil)-Date.now();
+if(repeatExpiryMs>0&&repeatExpiryMs<2147483647)setTimeout(expireRepeat,repeatExpiryMs+1);
 
 function holdingsDisclosure(){
  const count=stocks.filter(s=>s.held).length;
