@@ -540,6 +540,19 @@ def main():
         ok = abs(a - b) <= TOL
         hard_ok = hard_ok and ok
         print(f"  {k:12} csv=${a:>13,.2f}   dashboard=${b:>13,.2f}   {'OK' if ok else '!! MISMATCH'}")
+    unsettled_applied = float(got.get("unsettledActivityCashApplied") or 0)
+    adjusted_written = float(
+        got.get("adjustedAccountNetWorth", got["accountNetWorth"])
+    )
+    adjusted_expected = round(exp["accountNetWorth"] + unsettled_applied, 2)
+    adjusted_ok = abs(adjusted_written - adjusted_expected) <= TOL
+    hard_ok = hard_ok and adjusted_ok
+    print(
+        f"  {'adjustedValue':12} broker=${exp['accountNetWorth']:>10,.2f}"
+        f" + unsettled=${unsettled_applied:>9,.2f}"
+        f" → dashboard=${adjusted_written:>13,.2f}"
+        f"   {'OK' if adjusted_ok else '!! MISMATCH'}"
+    )
     held_ok = exp["numHeld"] == got["numHeld"]
     flag = "OK" if held_ok else "!! differs (check for dust lots / dropped names)"
     print(f"  {'numHeld':12} csv={exp['numHeld']:>14}   dashboard={got['numHeld']:>14}   {flag}")
@@ -559,7 +572,12 @@ def main():
         sys.exit("\n!! VERIFICATION FAILED: the dashboard does not match the Portfolio CSV.\n"
                  "   A holding or an entire account may have been dropped. Do NOT trust this\n"
                  "   dashboard until generate.parse_portfolio is fixed. See docs/METHODOLOGY.md.")
-    print("  ✓ shares, cost basis, equities, cash, pending, options, and whole-account net worth match the broker CSV")
+    print("  ✓ shares, cost basis, equities, cash, pending, options, and broker-reconstructed whole-account value match the CSV")
+    if unsettled_applied:
+        print(
+            f"  ⚠ adjusted estimated whole-account value ${adjusted_written:,.2f} "
+            f"includes ${unsettled_applied:+,.2f} settlement-aware activity cash"
+        )
     publish_verified_dashboard(staged_out, target_out)
     print(f"  ✓ atomically published verified dashboard → {os.path.relpath(target_out, HERE)}")
 
@@ -591,6 +609,14 @@ def main():
         "dividends": got["dividends"],
         "netWorthNow": got["netWorthNow"],
         "accountNetWorth": got.get("accountNetWorth"),
+        "brokerReconstructedAccountNetWorth": got.get(
+            "brokerReconstructedAccountNetWorth", got.get("accountNetWorth")
+        ),
+        "adjustedAccountNetWorth": got.get(
+            "adjustedAccountNetWorth", got.get("accountNetWorth")
+        ),
+        "unsettledActivityCashCandidate": got.get("unsettledActivityCashCandidate"),
+        "unsettledActivityCashApplied": got.get("unsettledActivityCashApplied"),
         "cashTotal": got.get("cashTotal"),
         "pendingTotal": got.get("pendingTotal"),
         "optMarkNet": got.get("optMarkNet"),

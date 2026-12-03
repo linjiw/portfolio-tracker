@@ -1934,7 +1934,7 @@ def fmt_pct(value: Optional[float]) -> str:
         return "-"
 
 
-def build_document(args) -> dict:
+def build_document(args, *, include_prices=False) -> dict:
     company_tickers = [c.ticker for c in UNIVERSE]
     payload = read_dashboard_payload(Path(args.dashboard)) if args.dashboard else None
     target_as_of = dashboard_market_as_of(payload)
@@ -1944,6 +1944,8 @@ def build_document(args) -> dict:
         market_data_as_of=target_as_of,
     )
     tickers = company_tickers + ["SOXX", *required_fx_tickers(profiles, company_tickers)]
+    if include_prices:
+        tickers.append("SMH")
     raw_prices = load_market_data(tickers, args.period, no_fetch=args.no_fetch)
     profiles = align_market_profile_as_of(profiles, raw_prices, target_as_of)
     raw_rows = len(raw_prices) if raw_prices is not None else 0
@@ -1953,6 +1955,7 @@ def build_document(args) -> dict:
     scores, latest_date = build_scores(prices, exposures, profiles, reference_date=target_as_of)
     generated_at = dt.datetime.now().astimezone().isoformat(timespec="seconds")
     return {
+        **({"_alignedPrices": prices} if include_prices else {}),
         "schemaVersion": 3,
         "researchOnly": True,
         "decisionGrade": False,

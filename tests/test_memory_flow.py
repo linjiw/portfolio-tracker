@@ -235,7 +235,7 @@ class MemoryFlowTests(unittest.TestCase):
         washout = next(item for item in memory_flow.hypothesis_audit(symbols, leverage)
                        if item["id"] == "leverage_washed_out")
         self.assertEqual("REJECTED", washout["verdict"])
-        self.assertIn("SK hynix-specific margin balance", washout["missingDecisiveData"])
+        self.assertIn("continuous SK hynix credit in KRW and issue-level forced sales", washout["missingDecisiveData"])
 
     def test_nasdaq_retail_tracker_keeps_top_five_coverage_caveat(self):
         result = memory_flow.parse_nasdaq_retail_tracker({"data": {

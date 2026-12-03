@@ -2,8 +2,9 @@
 
 The dashboard's JS template consumes ``DATA.<key>`` for a fixed set of
 top-level keys. ``build_payload`` produces the core keys; the optional
-research layers (decision / aiSemiQuant / aiWatchlist / aics / marketMass /
-momentumTop3 / financialStatus) are attached in ``main`` via ``load_*`` helpers. These tests
+research layers (decision / aiSemiQuant / aiWatchlist / aics / companyDeepDives /
+portfolioValuation / marketMass / momentumTop3 / financialStatus / memoryFlow / memoryLeverage) are
+attached in ``main`` via ``load_*`` helpers. These tests
 build a payload from a small synthetic portfolio and assert:
 
 * every UI-expected top-level key is present (core + optional loaders),
@@ -31,11 +32,12 @@ ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 UI_CORE_KEYS = {
     "summary", "stocks", "options", "series", "portfolioFib", "behavior",
     "risk", "bridge", "account", "alloc", "qqqTqqq", "counterfactual",
-    "optionSettlements",
+    "optionSettlements", "ndxCreditSpreads",
 }
 UI_OPTIONAL_KEYS = {
     "decision", "aiSemiQuant", "aiWatchlist", "aics", "marketMass",
     "momentumTop3", "financialStatus", "closeVsIntraday", "artifactHealth",
+    "companyDeepDives", "portfolioValuation", "memoryFlow", "memoryLeverage",
 }
 
 
@@ -126,10 +128,14 @@ class PayloadSchemaTests(unittest.TestCase):
                 "aiSemiQuant": generate.load_ai_semi_quant(td, None, health),
                 "aiWatchlist": generate.load_ai_watchlist(td, None, health),
                 "aics": generate.load_aics_payload(td, None, health),
+                "companyDeepDives": generate.load_company_deep_dives(td, None, health),
+                "portfolioValuation": generate.load_portfolio_valuation(td, None, health),
                 "marketMass": generate.load_market_mass_dashboard(td, None, health),
                 "momentumTop3": generate.load_momentum_top3(td, None, health),
                 "financialStatus": generate.load_financial_status(td, None, health),
                 "closeVsIntraday": generate.load_close_vs_intraday(td, None, health),
+                "memoryFlow": generate.load_memory_flow(td, None, health),
+                "memoryLeverage": generate.load_memory_leverage(td, None, health),
                 "artifactHealth": health,
             }
         self.assertEqual(set(optional.keys()), UI_OPTIONAL_KEYS)

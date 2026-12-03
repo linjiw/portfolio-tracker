@@ -115,8 +115,13 @@ def test_decision_and_market_research_copy_is_html_escaped() -> None:
 def test_memory_flow_route_has_a_real_panel_not_only_a_nav_button() -> None:
     src = generate.HTML_TEMPLATE
 
-    assert "memflow:()=>memoryFlowCard()" in src
-    assert re.search(r"const segs=\[[^\]]*'memflow'", src)
+    assert "memflow:()=>memoryEvidenceCard()+memoryLeverageCard()+memoryFlowCard()" in src
+    assert "导出逐日数据 CSV" in src
+    assert "function memoryLeverageCard()" in src
+    assert "function memoryLeverageChart(D)" in src
+    assert "DATA.memoryLeverage" in src
+    assert "高分表示可观察到的杠杆更拥挤" in src
+    assert "它不是下跌概率、崩盘概率或自动交易信号" in src
     assert "data-seg=\"memflow\"" in src
     assert "P.sharesIssuedDenominatorVerified" in src
     assert "mfNum(P.adsPerLocalShare,0)" in src
@@ -142,7 +147,25 @@ def test_account_copy_and_composition_do_not_overstate_cash() -> None:
     assert "负债 / 净负额（单独展示）" in src
     assert "保证金借记 (margin debit) 与购买力不在本导出中" in src
     assert "历史验证不足" in src
-    assert re.search(r"hist0\.status==='insufficient_history'", src)
+    assert "hist0.statisticalMetricsAvailable===true" in src
+    assert "hist0.minimumEvaluatedPairs" in src
+
+
+def test_ndx_credit_spread_scorecard_is_realized_only_and_precedes_reference_risk() -> None:
+    src = generate.HTML_TEMPLATE
+
+    assert "function ndxCreditSpreadBarChart(rows)" in src
+    assert "function ndxCreditSpreadPerformanceCard()" in src
+    assert "DATA.ndxCreditSpreads" in src
+    assert "r.pnlKind==='REALIZED'" in src
+    assert "NDX call credit spread 与 put credit spread 每笔已实现盈亏柱状图" in src
+    assert "组持有中 · 不计入战绩" in src
+    assert "同一开仓日与到期日的 Call/Put 两翼可能属于一组 iron condor" in src
+    assert re.search(
+        r"bridgeCard\(\)\+\s*ndxCreditSpreadPerformanceCard\(\)\+\s*"
+        r"`<div class=\"ref-divider\"[^`]*以下为参考资料 · 点开查看",
+        src,
+    )
 
 
 def test_return_and_realized_quality_are_visible_and_alertable() -> None:
@@ -199,3 +222,176 @@ def test_close_vs_intraday_ui_respects_producer_quality_gate() -> None:
     assert "DATA INSUFFICIENT" in src
     assert "allPortfolioWindowsPass" in src
     assert "ok:qualityOk(w)" in src
+
+
+def test_company_deep_dive_loader_uses_registered_artifact_key(monkeypatch) -> None:
+    seen = {}
+
+    def fake_loader(out_dir, key, reference_date=None, health=None):
+        seen.update(
+            out_dir=out_dir,
+            key=key,
+            reference_date=reference_date,
+            health=health,
+        )
+        return {"companies": []}
+
+    monkeypatch.setattr(generate, "_load_optional_artifact", fake_loader)
+    health = {}
+
+    assert generate.load_company_deep_dives("/tmp/research", "2026-07-14", health) == {
+        "companies": []
+    }
+    assert seen == {
+        "out_dir": "/tmp/research",
+        "key": "companyDeepDives",
+        "reference_date": "2026-07-14",
+        "health": health,
+    }
+
+
+def test_company_deep_dive_is_a_real_research_workspace_route() -> None:
+    src = generate.HTML_TEMPLATE
+
+    assert "deepdive:'公司深研'" in src
+    assert re.search(r"label:'研究·AI'[^\n]*'deepdive'", src)
+    assert 'data-seg="deepdive"' in src
+    assert "deepdive:()=>companyDeepDiveTab()" in src
+    assert "deepdive:['companyDeepDives']" in src
+    assert "memflow:['memoryFlow','memoryLeverage']" in src
+    assert "payload[\"companyDeepDives\"] = load_company_deep_dives" in open(
+        generate.__file__, encoding="utf-8"
+    ).read()
+
+
+def test_memory_leverage_payload_is_loaded_into_dashboard() -> None:
+    source = open(generate.__file__, encoding="utf-8").read()
+
+    assert 'return _load_optional_artifact(out_dir, "memoryLeverage"' in source
+    assert 'payload["memoryLeverage"] = load_memory_leverage' in source
+
+
+def test_company_deep_dive_has_complete_decision_surface() -> None:
+    src = generate.HTML_TEMPLATE
+
+    for fn in (
+        "function companyDeepDiveTab()",
+        "function ddLiveOverlay(c)",
+        "function ddSnapshotComparison(c)",
+        "function ddGuidance(c)",
+        "function ddEcosystem(c)",
+        "function ddOpportunityRisk(c)",
+        "function ddScenarios(c)",
+        "function ddMonitoring(c)",
+        "function ddEvidenceLedger(c)",
+    ):
+        assert fn in src
+
+    assert "Q1 / Q2 财务对照" in src
+    assert "H1 → H2 required → Q3 → Q4 → FY" in src
+    assert "Base case：" in src
+    assert "上游 · Upstream" in src
+    assert "下游 · Customers" in src
+    assert "互补与扩张 · Complements" in src
+    assert "替代与对冲 · Substitutes" in src
+    assert "BULL / BASE / BEAR" in src
+    assert "证据账本" in src
+
+
+def test_company_deep_dive_dynamic_content_and_source_links_are_hardened() -> None:
+    src = generate.HTML_TEMPLATE
+
+    assert "function deepDiveMatch(id)" in src
+    assert "function deepDiveSelect(id)" in src
+    assert "const c=deepDiveMatch(id);if(!c)return" in src
+    assert 'value="${esc(x.companyId)}"' in src
+    assert '${esc(c.headline||T.summary||\'—\')}' in src
+    assert '${esc(e.claim||\'\')}' in src
+    assert "const s=sm.get(id),u=s&&safeUrl(s.url)" in src
+    assert 'href="${u}" target="_blank" rel="noopener noreferrer"' in src
+    assert 'href="${s.url}"' not in src
+    assert 'data-deepdive-id="${esc(deepDive.companyId)}"' in src
+    assert "deepDiveOpen(this.dataset.deepdiveId)" in src
+
+
+def test_company_deep_dive_uses_live_overlays_without_invented_targets() -> None:
+    src = generate.HTML_TEMPLATE
+
+    assert "const keys=[c.ticker,...(c.aliases||[])]" in src
+    assert "(DATA.summary||{}).marketValue" in src
+    assert "(A.portfolioOverlay||{}).totalAicsWeightPct" in src
+    assert "DATA.financialStatus||{}" in src
+    assert "priceToEarningsTTM" in src
+    assert "freeCashFlowYieldTTM" in src
+    assert "非目标价；用条件和信号管理论点" in src
+    assert "Math.random" not in src
+
+
+def test_portfolio_valuation_is_a_real_all_holdings_workspace_route() -> None:
+    src = generate.HTML_TEMPLATE
+    source = open(generate.__file__, encoding="utf-8").read()
+
+    assert "valuation:'估值区间'" in src
+    assert re.search(r"label:'研究·AI'[^\n]*'valuation'", src)
+    assert 'data-seg="valuation"' in src
+    assert "valuation:()=>portfolioValuationCard()" in src
+    assert "valuation:['portfolioValuation']" in src
+    assert 'return _load_optional_artifact(out_dir, "portfolioValuation"' in source
+    assert 'payload["portfolioValuation"] = load_portfolio_valuation' in source
+
+
+def test_portfolio_valuation_surface_is_explicit_and_fail_closed() -> None:
+    src = generate.HTML_TEMPLATE
+
+    for fn in (
+        "function portfolioValuationCard()",
+        "function portfolioValuationDetail(r)",
+        "function valScenarioBlock(r)",
+        "function valOfficialBlock(r)",
+        "function valFinancialBlock(r)",
+        "function valTechnicalBlock(r)",
+        "function valFutureDirectionBlock(r)",
+    ):
+        assert fn in src
+    assert "研究草案（research-only / non-decision-grade）· 12–18 个月" in src
+    assert "Yahoo 第三方分析师 low / median / high 一致预期" in src
+    assert "它们<b>不等于内部公允价值</b>" in src
+    assert "fallback 行不会显示目标价" in src
+    assert "草案买入带" in src
+    assert "草案减仓带" in src
+    assert "Base upside" in src
+    assert "fallback 方法明确不显示 Bear / Base / Bull 目标价" in src
+    assert "fallback 的 “—” 是有意留空，不是零美元目标价" in src
+    assert "const mobile=rows.map" in src
+    assert "data-val-ticker" in src
+    assert "valuationSelect(this.dataset.valTicker)" in src
+    assert "onclick=\"valuationSelect('${" not in src
+
+
+def test_portfolio_valuation_detail_keeps_thesis_and_target_sources_separate() -> None:
+    src = generate.HTML_TEMPLATE
+
+    assert "const t=c.thesis||{}" in src
+    assert "['未来方向',t.summary||c.headline]" in src
+    assert "['主要机会',t.keyOpportunity]" in src
+    assert "['失效风险',t.keyRisk]" in src
+    assert "进入公司深研 →" in src
+    assert 'data-deepdive-id="${esc(c.companyId)}"' in src
+    assert "deepDiveOpen(this.dataset.deepdiveId)" in src
+    assert "它们<b>没有参与</b> Yahoo low / median / high 目标价" in src
+    assert "issuer-reported facts · 不是分析师预测" in src
+    assert "标准化筛查是背景证据，不是目标价模型" in src
+    assert "技术背景不替代基本面公允价值" in src
+
+def test_every_workspace_tool_has_a_description_and_renderer() -> None:
+    src = generate.HTML_TEMPLATE
+    registry = src.split("const WS_MAP=[", 1)[1].split("];", 1)[0]
+    routes = re.findall(r"'([a-z]+)'", ",".join(re.findall(r"segs:\[([^\]]+)\]", registry)))
+    template = src.split('<template id="portfolio-tabs">', 1)[1].split("</template>", 1)[0]
+    buttons = re.findall(r'<button data-seg="([^"]+)" title="[^"]+">', template)
+    renderers = src.split("const PANEL_RENDERERS_OV={", 1)[1].split("\n};", 1)[0]
+    assert len(routes) == len(set(routes))
+    assert sorted(routes) == sorted(buttons)
+    assert set(routes) == set(re.findall(r"^ ([a-z]+):", renderers, flags=re.M))
+    assert "ov:WS_MAP.flatMap(w=>w.segs)" in src
+    assert "const segs=VALID_SEG.ov" in src

@@ -1976,13 +1976,88 @@ def model_card(base: dict, scores: List[dict], edges: List[dict], previous: Opti
     }
 
 
+def backfill_signal_outcomes(snapshots, prices, cutoff):
+    """Mark real saved selections at subsequent closes without inventing scores."""
+    result = {"asOf": cutoff, "priceSessionCount": 0, "signals": [], "horizons": [5, 21],
+              "source": "Yahoo Finance adjusted closes, with daily FX to USD",
+              "method": "Equal-weight gross buy-and-hold from the first US session with complete USD marks for all five names in the five sessions after publication. The 5- and 21-session exits use exact closes. Signals can overlap."}
+    if prices is None or not cutoff or "SOXX" not in prices:
+        return result
+    from zoneinfo import ZoneInfo
+    prices = prices.sort_index().loc[:cutoff]
+    sessions = prices["SOXX"].dropna().index
+    if not len(sessions):
+        return result
+    marks = {}
+    specs = dict(historical_basket_specs())
+    for snap in snapshots:
+        when = parse_snapshot_time(snap)
+        if not when or not snap.get("marketDataAsOf") or snap["marketDataAsOf"] > cutoff:
+            continue
+        publish_date = max(when.astimezone(ZoneInfo("America/New_York")).date().isoformat(), snap["marketDataAsOf"])
+        eligible_scores = [r for r in snapshot_rows(snap) if isinstance(r.get("finalInvestmentScore"), (float, int)) and math.isfinite(r["finalInvestmentScore"])]
+        selected = specs["Top Final Score"](eligible_scores)[:5]
+        tickers = [r["ticker"] for r in selected]
+        obs = {"signalDate": snap["marketDataAsOf"], "publishedAt": snap["generatedAt"],
+               "members": tickers, "entryDate": None, "returns": {}, "dailyMarks": []}
+        result["signals"].append(obs)
+        if len(selected) != 5:
+            obs["status"] = "incomplete_selection"
+            continue
+        entry = sessions.searchsorted(publish_date, side="right")
+        if entry >= len(sessions):
+            obs["status"] = "pending_entry"
+            continue
+        series = []
+        for r in selected:
+            sym = r["ticker"]
+            currency = (r.get("market") or {}).get("currency")
+            key = (sym, currency)
+            if key not in marks:
+                fx = aiq.FX_SPECS.get(currency)
+                converted = None
+                if sym in prices and fx:
+                    close = prices[sym].dropna()
+                    if currency == "USD":
+                        converted = close
+                    elif fx[0] in prices:
+                        # Both marks must exist on the stated session.
+                        rate = prices[fx[0]].reindex(close.index)
+                        converted = close * rate if fx[1] == "multiply" else close / rate.where(rate > 0)
+                marks[key] = converted
+            series.append(marks[key])
+        for entry_index in range(entry, min(entry + 5, len(sessions))):
+            start_day = sessions[entry_index]
+            bases = [s.get(start_day) if s is not None else None for s in series]
+            if all(v is not None and math.isfinite(v) and v > 0 for v in bases):
+                obs["entryDate"] = start_day.date().isoformat()
+                entry = entry_index
+                break
+        else:
+            obs["status"] = "pending_entry" if entry + 5 > len(sessions) else "missing_entry_marks"
+            continue
+        for offset, day in enumerate(sessions[entry:entry+22]):
+            values = [s.get(day) for s in series]
+            if any(v is None or not math.isfinite(v) or v <= 0 for v in values):
+                continue
+            gross = round(100 * (sum(v / b for v, b in zip(values, bases)) / len(bases) - 1), 3)
+            obs["dailyMarks"].append({"session": offset, "date": day.date().isoformat(), "grossPct": gross})
+            if offset in result["horizons"]:
+                obs["returns"][str(offset)] = gross
+        obs["status"] = "complete" if len(obs["returns"]) == len(result["horizons"]) else ("pending_exit" if entry + 21 >= len(sessions) else "missing_exit_marks")
+    if result["signals"]:
+        first = min(o["signalDate"] for o in result["signals"])
+        result["priceSessionCount"] = len(sessions[sessions >= first])
+    return result
+
+
 def build_aics_document(args, previous: Optional[dict] = None, history_snapshots: Optional[List[dict]] = None) -> dict:
     base_args = SimpleNamespace(
         dashboard=getattr(args, "dashboard", str(DASHBOARD)),
         period=getattr(args, "period", "2y"),
         no_fetch=getattr(args, "no_fetch", False),
     )
-    base = aiq.build_document(base_args)
+    base = aiq.build_document(base_args, include_prices=True)
     base_rows = base["scores"]
     generated_at_override = getattr(args, "generated_at", None)
     if generated_at_override:
@@ -2037,8 +2112,8 @@ def build_aics_document(args, previous: Optional[dict] = None, history_snapshots
     overlay = portfolio_overlay(scores)
     attribution = return_attribution(scores)
     generated_at_iso = generated_at.isoformat(timespec="seconds")
-    benchmark_prices = aiq.load_market_data(("SOXX", "SMH"), getattr(args, "period", "2y"), no_fetch=getattr(args, "no_fetch", False))
-    benchmark_prices = aiq.truncate_market_data(benchmark_prices, base.get("marketDataAsOf"))
+    aligned_prices = base.pop("_alignedPrices")
+    benchmark_prices = aligned_prices
     benchmark_snapshot = benchmark_snapshot_rows(benchmark_prices)
     current_snapshot = compact_score_snapshot(generated_at_iso, base.get("marketDataAsOf"), scores, benchmark_snapshot)
     doc = {
@@ -2070,6 +2145,13 @@ def build_aics_document(args, previous: Optional[dict] = None, history_snapshots
         "sources": base.get("sources") or [],
         "disclaimer": "Research framework only. Not investment advice, not a recommendation, and not a guarantee of future return.",
     }
+    observed = ordered_backtest_snapshots(validation_snapshots, current_snapshot)
+    outcomes = backfill_signal_outcomes(observed, aligned_prices, doc.get("marketDataAsOf"))
+    if not outcomes["signals"]:
+        archived = ((previous_output or {}).get("backtest") or {}).get("outcomeBackfill") or {}
+        if archived.get("signals") and (not outcomes["asOf"] or archived.get("asOf", "") <= outcomes["asOf"]):
+            outcomes = archived  # retain its own price cutoff for cache-only rebuilds
+    doc["backtest"]["outcomeBackfill"] = outcomes
     return doc
 
 
@@ -2139,6 +2221,16 @@ def render_report(doc: dict) -> str:
             f"{windows.get('1Y', {}).get('returnPct', '-')} |"
         )
     history_validation = ((doc.get("backtest") or {}).get("historyValidation") or {})
+    outcomes = (doc.get("backtest") or {}).get("outcomeBackfill") or {}
+    signals = outcomes.get("signals") or []
+    if signals:
+        lines.extend(["", "## Saved signal outcomes", "",
+                      f"Adjusted prices through {outcomes.get('asOf')}. Observed rankings: {len(signals)}. {outcomes['method']}",
+                      "", "| Signal | Entry close | 5-session gross % | 21-session gross % |",
+                      "| --- | --- | ---: | ---: |"])
+        for signal in signals:
+            returns = signal.get("returns") or {}
+            lines.append(f"| {signal['signalDate']} | {signal.get('entryDate') or '—'} | {returns.get('5', '—')} | {returns.get('21', '—')} |")
     lines.extend(
         [
             "",

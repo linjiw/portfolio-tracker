@@ -75,6 +75,40 @@ def decoded_text(value: object) -> str:
     return str(value)
 
 
+def derive_analysis_as_of(payload: dict, requested_as_of: dt.date) -> str:
+    """Return the completed market session accepted by the initial MTM gate."""
+    summary = payload.get("summary")
+    raw = summary.get("priceAsOf") if isinstance(summary, dict) else None
+    if not isinstance(raw, str):
+        raise RuntimeError("initial_mark_to_market: summary.priceAsOf must be an ISO date")
+    try:
+        parsed = dt.date.fromisoformat(raw)
+    except ValueError as exc:
+        raise RuntimeError(
+            "initial_mark_to_market: summary.priceAsOf must be an ISO date"
+        ) from exc
+    if raw != parsed.isoformat():
+        raise RuntimeError(
+            "initial_mark_to_market: summary.priceAsOf must be a canonical ISO date"
+        )
+    if parsed > requested_as_of:
+        raise RuntimeError(
+            "initial_mark_to_market: summary.priceAsOf "
+            f"{parsed} is after requested --as-of {requested_as_of}"
+        )
+    return parsed.isoformat()
+
+
+def market_sentinel_news_args(*, include_news: bool, telegram: bool) -> list[str]:
+    """Telegram briefs always require a live news scan."""
+    return [] if (include_news or telegram) else ["--no-news"]
+
+
+def portfolio_valuation_network_args(*, no_fetch: bool) -> list[str]:
+    """Only the normal full refresh may request live analyst target data."""
+    return [] if no_fetch else ["--allow-network"]
+
+
 class RefreshRun:
     def __init__(self, args: argparse.Namespace) -> None:
         now = dt.datetime.now().astimezone()
@@ -333,14 +367,31 @@ def main(argv: list[str] | None = None) -> int:
             *(["--allow-stale-prices"] if args.allow_stale_prices else []),
             *fetch_flag,
         ])
-        run.inspect_dashboard(mtm_stage, "initial_mark_to_market", require_fresh=True)
+        mtm_payload = run.inspect_dashboard(mtm_stage, "initial_mark_to_market", require_fresh=True)
+        analysis_as_of = derive_analysis_as_of(mtm_payload, as_of_date)
+        run.manifest["analysisAsOf"] = analysis_as_of
+        run.write_manifest()
         analysis_dashboard = mtm_stage
 
         run.command("financial_status", [
             python, ROOT / "scripts" / "financial_status_score.py",
-            "--dashboard", analysis_dashboard, "--as-of", args.as_of,
+            "--dashboard", analysis_dashboard, "--as-of", analysis_as_of,
+            *(["--allow-non-point-in-time"]
+              if dt.date.fromisoformat(analysis_as_of) < dt.date.today() else []),
             *(["--no-fetch"] if args.no_fetch else ["--refresh-cache"]),
         ], required=False)
+        run.command("company_deep_dives", [
+            python, ROOT / "scripts" / "company_deep_dive.py",
+            "--dashboard", analysis_dashboard,
+            "--refresh-reports" if not args.no_fetch and analysis_as_of == dt.date.today().isoformat() else "--reuse-reports",
+        ])
+        run.command("portfolio_valuation", [
+            python, ROOT / "scripts" / "portfolio_valuation.py",
+            "--dashboard", analysis_dashboard,
+            "--as-of", analysis_as_of,
+            "--output", OUTPUT / "portfolio_valuation.json",
+            *portfolio_valuation_network_args(no_fetch=args.no_fetch),
+        ])
         for name, script in (("ai_semi_quant", "ai_semi_quant.py"),
                              ("ai_watchlist", "ai_watchlist_score.py"),
                              ("aics", "aics_tool.py")):
@@ -349,17 +400,29 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 run.command(name, [python, ROOT / "scripts" / script, "--dashboard", analysis_dashboard], required=False)
         run.command("momentum_top3", [python, ROOT / "scripts" / "momentum_top3.py", *fetch_flag], required=False)
-        run.command("memory_flow", [
-            python, ROOT / "scripts" / "memory_flow.py", "--as-of", args.as_of, *fetch_flag,
+        memory_flow_ok = run.command("memory_flow", [
+            python, ROOT / "scripts" / "memory_flow.py",
+            "--as-of", analysis_as_of,
+            "--korea-lookback-days", "190",
+            "--naver-pages", "8",
+            *fetch_flag,
         ], required=False)
+        if memory_flow_ok:
+            run.command("memory_leverage", [
+                python, ROOT / "scripts" / "korea_memory_leverage_score.py",
+                "--as-of", analysis_as_of,
+            ], required=False)
+        else:
+            run.skip("memory_leverage", "dependency memory_flow failed")
 
         live_only = [
             ("market_mass", [python, ROOT / "scripts" / "market_mass_dashboard.py",
                              "--input-dir", args.input_dir, "--portfolio", args.portfolio]),
-            ("usd_liquidity", [python, ROOT / "scripts" / "usd_liquidity_score.py", "--as-of", args.as_of]),
+            ("usd_liquidity", [python, ROOT / "scripts" / "usd_liquidity_score.py",
+                               "--as-of", analysis_as_of]),
             ("decision_analysis", [python, ROOT / "scripts" / "decision_analysis.py", "--dashboard", analysis_dashboard]),
             ("close_vs_intraday", [python, ROOT / "scripts" / "close_vs_intraday.py",
-                                    "--dashboard", analysis_dashboard, "--as-of", args.as_of]),
+                                    "--dashboard", analysis_dashboard, "--as-of", analysis_as_of]),
         ]
         for name, cmd in live_only:
             if args.no_fetch:
@@ -380,7 +443,11 @@ def main(argv: list[str] | None = None) -> int:
 
         downstream = [
             ("market_sentinel", [python, ROOT / "scripts" / "market_sentinel.py",
-                                 "--dashboard", DASHBOARD, *([] if args.news else ["--no-news"])]),
+                                 "--dashboard", DASHBOARD,
+                                 *market_sentinel_news_args(
+                                     include_news=args.news,
+                                     telegram=args.telegram,
+                                 )]),
             ("spmo_momentum", [python, ROOT / "scripts" / "spmo_momentum_sleeve.py", "--dashboard", DASHBOARD]),
             ("position_signals", [python, ROOT / "scripts" / "generate_position_signal_report.py", "--dashboard", DASHBOARD]),
             ("trend_execution", [python, ROOT / "scripts" / "generate_trend_execution_plan.py", "--dashboard", DASHBOARD,

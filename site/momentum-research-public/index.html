@@ -21,7 +21,7 @@
         </span>
       </a>
       <nav aria-label="页面导航">
-        <a href="#now">现在怎么做</a>
+        <a href="#now">发布时模型</a>
         <a href="#research">研究面板</a>
         <a href="#quality">质量台账</a>
         <a href="#method">方法与限制</a>
@@ -33,17 +33,16 @@
   <main id="main">
     <section class="hero" aria-labelledby="hero-title">
       <div>
-        <p class="eyebrow">严格脱敏 · 聚合指标 · 非投资建议</p>
-        <h1 id="hero-title">让每个动量决策<br>都能被解释与复验</h1>
+        <p class="eyebrow">历史研究 · 六组模型</p>
+        <h1 id="hero-title">动量策略历史回放</h1>
         <p class="hero__copy">
-          这里不读取账户、持仓、交易或本地运行目录。站点只接受公开 schema
-          明确允许的策略指标、时间序列、模型暴露和研究限制。
+          比较策略收益、回撤和每月调仓记录。选择回放日期，可查看当时模型持仓与触发条件。
         </p>
       </div>
       <aside class="hero__status" aria-label="数据状态">
         <span class="status-dot" aria-hidden="true"></span>
         <div>
-          <span>公开数据状态</span>
+          <span>历史研究版本</span>
           <strong id="data-status">正在验证…</strong>
           <small id="generated-date">—</small>
         </div>
@@ -53,14 +52,14 @@
     <section id="now" class="section section--compact action-board" aria-labelledby="now-title">
       <div class="section-heading section-heading--compact">
         <div>
-          <p class="eyebrow">CURRENT PLAYBOOK</p>
-          <h2 id="now-title">现在该做什么</h2>
+          <p class="eyebrow">RELEASE SNAPSHOT</p>
+          <h2 id="now-title">发布时的模型状态</h2>
         </div>
         <p class="action-board__intro">
-          六组模型各自独立表达；颜色同时配有文字与形状。点击任一策略，进入对应研究截面。
+          选择策略，查看该版本的模型仓位和历史表现。
         </p>
       </div>
-      <div id="overview-grid" class="overview-grid" aria-live="polite" aria-label="六组策略当前行动概览"></div>
+      <div id="overview-grid" class="overview-grid" aria-live="polite" aria-label="发布时六组模型状态"></div>
     </section>
 
     <section id="research" class="section" aria-labelledby="research-title" tabindex="-1">
@@ -134,7 +133,7 @@
         <article class="detail-card detail-card--accent">
           <header>
             <span class="chart-kicker">CURRENT MODEL</span>
-            <h3>当前模型持仓</h3>
+            <h3>发布时模型持仓</h3>
           </header>
           <p class="privacy-caption">模型目标暴露，不是账户持仓或交易指令。</p>
           <div id="current-model" class="model-tracks"></div>

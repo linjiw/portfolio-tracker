@@ -35,12 +35,14 @@ except ModuleNotFoundError:  # direct ``python scripts/...`` execution
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_EXTENDED_PRICES = ROOT / "output" / "momentum_policy_lab" / "extended_prices.csv.gz"
-DEFAULT_TOP3_ARTIFACT = ROOT / "output" / "momentum_top3" / "momentum_top3.json"
-DEFAULT_QUALITY_ARTIFACT = (
-    ROOT / "output" / "momentum_data_quality" / "momentum_data_quality.json"
-)
-DEFAULT_SPMO_ARTIFACT = ROOT / "output" / "spmo_momentum" / "latest_spmo_momentum.json"
+# This historical release has its own audited inputs. Daily portfolio jobs
+# update a different universe, signal month, and SPMO snapshot.
+RELEASE_INPUTS = ROOT / "data" / "momentum_public_2026_07_17"
+DEFAULT_EXTENDED_PRICES = RELEASE_INPUTS / "benchmark_prices.csv.gz"
+DEFAULT_ADJUSTED_CLOSES = RELEASE_INPUTS / "adjusted_closes.csv.gz"
+DEFAULT_TOP3_ARTIFACT = RELEASE_INPUTS / "top3_reference.json"
+DEFAULT_QUALITY_ARTIFACT = RELEASE_INPUTS / "quality_reference.json"
+DEFAULT_SPMO_ARTIFACT = RELEASE_INPUTS / "spmo_reference.json"
 DEFAULT_OUTPUT = ROOT / "site" / "momentum-research-public" / "data" / "study.json"
 
 PUBLIC_STRATEGY_IDS = (
@@ -858,6 +860,7 @@ def _assert_public_safety(payload: Mapping[str, Any]) -> None:
 def build_public_study(
     *,
     extended_prices_path: Path = DEFAULT_EXTENDED_PRICES,
+    adjusted_closes_path: Path = DEFAULT_ADJUSTED_CLOSES,
     top3_artifact_path: Path = DEFAULT_TOP3_ARTIFACT,
     quality_artifact_path: Path = DEFAULT_QUALITY_ARTIFACT,
     spmo_artifact_path: Path = DEFAULT_SPMO_ARTIFACT,
@@ -867,7 +870,15 @@ def build_public_study(
     top3_source = _load_json(Path(top3_artifact_path))
     quality = _load_json(Path(quality_artifact_path))
     spmo = _load_json(Path(spmo_artifact_path))
-    price_cache = momentum_top3.read_price_cache()
+    release_date = _date(top3_source["asOf"])
+    if _date(spmo["asOf"]) != release_date:
+        raise ValueError("SPMO observation date disagrees with the public release")
+    price_cache = momentum_top3.read_price_cache(adjusted_closes_path)
+    audited = set(quality.get("securities", {}))
+    if (price_cache.empty or set(price_cache.columns) != audited
+            or _date(price_cache.index[-1]) != release_date):
+        raise ValueError("adjusted closes do not match the audited release date and universe")
+    frame = frame.loc[:release_date]
 
     if quality.get("decisionGradeGate") != "BLOCK_DECISION_GRADE":
         raise ValueError("historical data-quality gate must fail closed")
@@ -881,6 +892,8 @@ def build_public_study(
     completed_signal_date = quality.get("data", {}).get("completedSignalDate")
     if completed_signal_date and signal_as_of != _date(completed_signal_date):
         raise ValueError("Top-3 signal date disagrees with the quality audit")
+    if _date(momentum_top3.latest_completed_month_signal_date(price_cache)) != signal_as_of:
+        raise ValueError("replay month disagrees with the audited signal date")
     if signal_as_of != "2026-06-30":
         raise ValueError("public release expects the audited 2026-06-30 signal")
     quality_data = quality.get("data", {})
@@ -911,7 +924,7 @@ def build_public_study(
             charge_entry_cost=True,
             trend_decisions=True,
         ),
-        _shadow_strategy(frame, as_of=generated_date, quality_ledger=ledger),
+        _shadow_strategy(frame, as_of=_date(frame["SPMO"].last_valid_index()), quality_ledger=ledger),
         _buy_hold_strategy(
             frame,
             "SPY",
@@ -921,10 +934,10 @@ def build_public_study(
             summary="SPY十年买入持有，仅用于比较收益与回撤，不是当前建议配置。",
             status="基准",
             current_models=_comparison_models(
-                "SPY", generated_date, float(frame["SPY"].dropna().iloc[-1])
+                "SPY", _date(frame["SPY"].last_valid_index()), float(frame["SPY"].dropna().iloc[-1])
             ),
             current_snapshot=_comparison_current_snapshot(
-                "SPY", generated_date, float(frame["SPY"].dropna().iloc[-1])
+                "SPY", _date(frame["SPY"].last_valid_index()), float(frame["SPY"].dropna().iloc[-1])
             ),
             quality_ledger=ledger,
             charge_entry_cost=False,
@@ -938,10 +951,10 @@ def build_public_study(
             summary="QQQ十年买入持有，仅用于比较纳指暴露，不是当前建议配置。",
             status="基准",
             current_models=_comparison_models(
-                "QQQ", generated_date, float(frame["QQQ"].dropna().iloc[-1])
+                "QQQ", _date(frame["QQQ"].last_valid_index()), float(frame["QQQ"].dropna().iloc[-1])
             ),
             current_snapshot=_comparison_current_snapshot(
-                "QQQ", generated_date, float(frame["QQQ"].dropna().iloc[-1])
+                "QQQ", _date(frame["QQQ"].last_valid_index()), float(frame["QQQ"].dropna().iloc[-1])
             ),
             quality_ledger=ledger,
             charge_entry_cost=False,

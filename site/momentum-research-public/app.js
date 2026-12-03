@@ -909,9 +909,10 @@ function renderStudy(study) {
   state.study = study;
   document.title = study.siteTitle;
   ui.dataStatus.textContent = study.dataStatus === "placeholder" ? "结构占位数据" : "公开研究数据";
-  ui.generatedDate.textContent = `数据日期 ${study.generatedDate}`;
-  ui.siteNotice.textContent = study.notice;
   const top3Proxy = study.strategies.find((strategy) => strategy.id === "top3-11m-proxy");
+  const monthlySignal = top3Proxy?.currentSnapshot?.asOf;
+  ui.generatedDate.textContent = `发布截点 ${study.generatedDate}${monthlySignal ? " · 月末信号 " + monthlySignal : ""}`;
+  ui.siteNotice.textContent = study.notice;
   ui.qualityAsOf.textContent = top3Proxy
     ? `已完成月末信号：${top3Proxy.currentModels[0].asOf} · 11M 锚点取每只证券在日历回看日前不超过3个交易日的最后有效收盘。`
     : "未找到11M候选信号截面。";

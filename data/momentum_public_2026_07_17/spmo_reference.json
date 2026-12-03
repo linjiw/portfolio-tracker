@@ -1,0 +1,10 @@
+{
+  "asOf": "2026-07-17",
+  "source": "SPMO observations and risk levels recorded in the July 17 public release",
+  "price": 143.89,
+  "ema21": 151.13,
+  "ema50": 147.55,
+  "levels": {"buyStop": 152.12, "buyLimit": 152.61, "invalidationClose": 146.56, "movingStop3Atr": 139.98},
+  "gates": {"marketDecisionLabel": "BLOCK_DATA"},
+  "actions": {"newAdd": "BLOCK"}
+}

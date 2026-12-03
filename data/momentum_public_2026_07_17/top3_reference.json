@@ -1,0 +1,10 @@
+{
+  "asOf": "2026-07-17",
+  "source": "Independent momentum_top3.run_backtest on audited adjusted closes through the release date",
+  "window": {"years": 10},
+  "cost_per_side": 0.001,
+  "strategies": [
+    {"id": "RET_11M_top3", "current_signal": {"as_of": "2026-06-30"}, "metrics": {"total_x": 861.6645}},
+    {"id": "RET_11M_top5", "current_signal": {"as_of": "2026-06-30"}, "metrics": {"total_x": 471.0775}}
+  ]
+}

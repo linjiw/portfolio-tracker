@@ -47,6 +47,7 @@ OUT_JSON = ROOT / "output" / "financial_status.json"
 OUT_CSV = ROOT / "output" / "financial_status.csv"
 OUT_MD = ROOT / "output" / "financial_status_report.md"
 CACHE_PATH = ROOT / "output" / "financial_status_fmp_cache.json"
+FUND_RESEARCH_PATH = ROOT / "data" / "fund_research.json"
 DEFAULT_CONFIG = Path.home() / ".config" / "ptrak" / "fmp.json"
 FMP_BASE = "https://financialmodelingprep.com/stable"
 SEC_BASE = "https://data.sec.gov"
@@ -82,7 +83,7 @@ FINAL_WEIGHTS = {
     "dataConfidence": 0.10,
 }
 
-ETF_SYMBOLS = {"QQQ", "VOO", "SPMO", "SOXQ", "HBMX", "RAM"}
+ETF_SYMBOLS = {"02315N857", "QQQ", "VOO", "SPMO", "SOXQ", "HBMX", "RAM", "TQQQ"}
 NON_COMPANY_SYMBOLS = {}
 ETF_NAME_HINTS = (
     " ETF",
@@ -91,11 +92,60 @@ ETF_NAME_HINTS = (
     " INDEX FUNDS",
     "INVESCO QQQ",
     "VANGUARD INDEX",
+    "VANGUARD TARGET",
     "ETF OPPORTUNITIES",
     "SPDR",
     "ISHARES",
     "PROSHARES",
 )
+
+
+def load_fund_research(path: Path = FUND_RESEARCH_PATH) -> dict:
+    """Load the curated sponsor-document lens for held fund wrappers.
+
+    This intentionally stays separate from operating-company financial scores:
+    a leveraged or index fund has no corporate earnings statement of its own.
+    Invalid or missing research fails soft so the daily company scorer can still
+    run, while coverage remains explicit in the omitted rows.
+    """
+    if not path.is_file():
+        return {}
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError, ValueError, json.JSONDecodeError):
+        return {}
+    if not isinstance(doc, dict) or doc.get("schemaVersion") != 1:
+        return {}
+    rows = doc.get("funds")
+    if not isinstance(rows, list):
+        return {}
+    methodology = doc.get("methodology") if isinstance(doc.get("methodology"), dict) else {}
+    weights = methodology.get("weights") if isinstance(methodology.get("weights"), dict) else {}
+    by_ticker: dict[str, dict] = {}
+    for raw in rows:
+        if not isinstance(raw, dict):
+            continue
+        ticker = str(raw.get("ticker") or "").strip().upper()
+        source = str(raw.get("primarySource") or "").strip()
+        score = num(raw.get("structureScore"))
+        if not ticker or ticker in by_ticker or not source.startswith("https://"):
+            continue
+        if score is None or not 0 <= score <= 100:
+            continue
+        components = raw.get("components") if isinstance(raw.get("components"), dict) else {}
+        if weights:
+            pairs = [(num(components.get(key)), num(weight)) for key, weight in weights.items()]
+            if any(value is None or weight is None or not 0 <= value <= 100 for value, weight in pairs):
+                continue
+            calculated = sum(value * weight for value, weight in pairs)
+            if abs(calculated - score) > 0.51:
+                continue
+        by_ticker[ticker] = raw
+    return {
+        "asOfDate": doc.get("asOfDate"),
+        "methodology": methodology,
+        "byTicker": by_ticker,
+    }
 
 
 def clamp(value: Optional[float], lo: float = 0.0, hi: float = 100.0, fallback: float = 50.0) -> float:
@@ -489,12 +539,16 @@ def classify_omission(stock: dict) -> Optional[str]:
         return NON_COMPANY_SYMBOLS[sym]
     if sym in ETF_SYMBOLS:
         return "ETF/fund exposure; company fundamentals lens is not applicable"
-    if "ETF" in asset or any(hint in name for hint in ETF_NAME_HINTS):
+    if "ETF" in asset or "基金" in asset or any(hint in name for hint in ETF_NAME_HINTS):
         return "ETF/fund exposure; company fundamentals lens is not applicable"
     return None
 
 
-def portfolio_rows(payload: dict, forced_symbols: Optional[List[str]] = None) -> Tuple[List[dict], List[dict]]:
+def portfolio_rows(
+    payload: dict,
+    forced_symbols: Optional[List[str]] = None,
+    fund_research: Optional[dict] = None,
+) -> Tuple[List[dict], List[dict]]:
     all_stocks = [s for s in payload.get("stocks", []) if isinstance(s, dict) and s.get("held")]
     # Exposure always uses the complete held-equity denominator.  Filtering a
     # report to one or two tickers must not make those names look like 100% of
@@ -515,8 +569,7 @@ def portfolio_rows(payload: dict, forced_symbols: Optional[List[str]] = None) ->
         )
         reason = classify_omission(row)
         if reason:
-            omitted.append(
-                {
+            omitted_row = {
                     "ticker": row.get("sym"),
                     "name": row.get("name"),
                     "assetClass": row.get("assetClass"),
@@ -525,7 +578,21 @@ def portfolio_rows(payload: dict, forced_symbols: Optional[List[str]] = None) ->
                     "portfolioWeightPct": row["portfolioWeightPct"],
                     "reason": reason,
                 }
+            research = ((fund_research or {}).get("byTicker") or {}).get(
+                str(row.get("sym") or "").upper()
             )
+            if isinstance(research, dict):
+                omitted_row["productResearch"] = {
+                    key: json_safe(research.get(key))
+                    for key in (
+                        "issuer", "productType", "objective", "expenseRatioPct",
+                        "grossExpenseRatioPct", "leverageMultiple", "resetFrequency",
+                        "structureScore", "components", "researchSummaryCn", "risksCn",
+                        "monitoringCn", "primarySource", "secondarySources",
+                    )
+                    if key in research
+                }
+            omitted.append(omitted_row)
         else:
             scored.append(row)
     return scored, omitted
@@ -1927,7 +1994,8 @@ def build_document(args: argparse.Namespace) -> dict:
         raise SystemExit("--max-symbols cannot be negative")
     payload = extract_dashboard_payload(args.dashboard)
     forced = [s.strip().upper() for s in args.symbols.split(",") if s.strip()] if args.symbols else None
-    companies, omitted = portfolio_rows(payload, forced)
+    fund_research = load_fund_research()
+    companies, omitted = portfolio_rows(payload, forced, fund_research)
     if args.max_symbols:
         companies = companies[: args.max_symbols]
     sources = {s.strip().lower() for s in args.sources.split(",") if s.strip()}
@@ -2002,6 +2070,11 @@ def build_document(args: argparse.Namespace) -> dict:
         "earningsWatch": sum(1 for s in scores if s.get("gate") == "EARNINGS_WATCH"),
     }
     summary = summarize(scores, omitted, calendar_status, client)
+    summary["fundProductResearchCount"] = sum(
+        1 for row in omitted if isinstance(row.get("productResearch"), dict)
+    )
+    summary["fundProductResearchAsOf"] = fund_research.get("asOfDate")
+    summary["fundProductResearchMethodology"] = fund_research.get("methodology") or {}
     selected_weight = sum(first_not_none(num(r.get("portfolioWeightPct")), 0.0) for r in scores + omitted)
     return {
         "schemaVersion": 1,

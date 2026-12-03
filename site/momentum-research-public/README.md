@@ -49,7 +49,7 @@ allowlist。
 
     python3 scripts/build_public_momentum_site_data.py
 
-生成器从空字典开始，只读取聚合研究结果；不会复制私人输出目录。
+本版使用 2026-07-17 封存的行情和模型参数，月末信号为 2026-06-30。基准行情截至 2026-07-10。生成器从这些输入重算收益路径，再按公开 schema 写入研究文件。
 
 ## GitHub Pages 模板
 

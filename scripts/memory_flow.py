@@ -33,8 +33,10 @@ import pandas as pd
 import requests
 
 try:
+    from scripts import memory_evidence
     from scripts.artifact_io import atomic_write_json, atomic_write_text
 except ModuleNotFoundError:  # direct ``python scripts/memory_flow.py``
+    import memory_evidence
     from artifact_io import atomic_write_json, atomic_write_text
 
 
@@ -1144,6 +1146,7 @@ def kofia_leverage_summary(
     credit = [credit_by_date[item] for item in common_dates]
     funds = [funds_by_date[item] for item in common_dates]
     current_credit, current_funds = credit[-1], funds[-1]
+    is_current = not as_of or (dt.date.fromisoformat(as_of) - dt.date.fromisoformat(date)).days <= 7
 
     total_field = "marginCreditTotalMillionKrw"
     kospi_field = "marginCreditKospiMillionKrw"
@@ -1179,6 +1182,7 @@ def kofia_leverage_summary(
     current_forced = finite(current_funds.get("forcedLiquidationMillionKrw"))
     return {
         "asOf": date,
+        "current": is_current,
         "totalMarginCreditTrillionKrw": rn(total / 1_000_000, 3) if total is not None else None,
         "totalMarginCredit5dChangePct": _change_for_sessions(credit, total_field, 5),
         "totalMarginCredit20dChangePct": _change_for_sessions(credit, total_field, 20),
@@ -1201,9 +1205,10 @@ def kofia_leverage_summary(
         "marketWideCreditClearingConfirmed": bool(
             total_from_peak is not None and total_from_peak <= -15
             and ratio_change20 is not None and ratio_change20 < 0
-        ),
+        ) if is_current else None,
         "clearingRule": "At least a 15% decline from the recent margin-credit peak plus a falling credit/deposit ratio.",
-        "source": "KOFIA FreeSIS official securities-company customer-funds and credit series",
+        "source": current_credit.get("source") or "KOFIA FreeSIS",
+        "sourceUrl": current_credit.get("sourceUrl") or "https://freesis.kofia.or.kr/",
         "directness": "official_market_wide_balance_series",
         "caveat": "Market-wide KOSPI/KOSDAQ balances do not isolate SK hynix or prove who was liquidated.",
     }
@@ -1286,12 +1291,12 @@ def leverage_summary(
         for row in rows
     ]
     drawdowns = [value for value in drawdowns if value is not None]
-    residual5 = sum(
-        finite((((row.get("investorFlow") or {}).get("5d") or {}).get("individualOtherResidualNetShares"))) or 0
-        for row in rows
-    )
+    flows = [r.get("investorFlow") or {} for r in rows]
+    residuals = [finite((flow.get("5d") or {}).get("individualOtherResidualNetShares"))
+                 for flow in flows if flow.get("current") is not False]
+    residual5 = sum(residuals) if residuals and len(residuals) == len(rows) and None not in residuals else None
     why_not = [
-        "ETF net share creation/redemption and shares outstanding are not connected.",
+        "Historical daily listed-unit counts and gross creations/redemptions remain incomplete.",
         "Investor-category residual flow is not the same as final beneficial ownership.",
     ]
     if market_margin:
@@ -1310,7 +1315,7 @@ def leverage_summary(
         "instrumentCount": len(rows),
         "averageDrawdownFrom20dHighPct": rn(statistics.mean(drawdowns), 2) if drawdowns else None,
         "individualOtherResidual5dShares": rn(residual5, 0),
-        "retailOtherStillNetBuying5d": residual5 > 0,
+        "retailOtherStillNetBuying5d": residual5 > 0 if residual5 is not None else None,
         "painConfirmed": bool(drawdowns and statistics.mean(drawdowns) <= -30),
         "positionClearingConfirmed": False,
         "marketMargin": dict(market_margin) if market_margin else None,
@@ -1437,6 +1442,8 @@ def hypothesis_audit(
 ) -> list[dict[str, Any]]:
     hynix = symbols.get("000660.KS") or {}
     flow = hynix.get("investorFlow") or {}
+    if flow.get("current") is False:
+        flow = {}
     technical = hynix.get("technical") or {}
     krx_short = hynix.get("krxShort") or {}
     lending = hynix.get("securitiesLending") or {}
@@ -1481,12 +1488,12 @@ def hypothesis_audit(
             f"Margin credit/customer deposits rose {ratio_change:.2f} percentage points rather than de-risking."
         )
     if not market_margin:
-        leverage_counter.append("Current margin-credit balances and ETF share redemptions are not connected.")
+        leverage_counter.append("Current market-wide credit and gross ETF redemptions are unavailable.")
 
     if market_margin:
         leverage_verdict = "MIXED" if market_margin.get("marketWideCreditClearingConfirmed") else "REJECTED"
         leverage_confidence = "high" if not market_margin.get("marketWideCreditClearingConfirmed") else "medium"
-        missing_leverage = ["SK hynix-specific margin balance", "daily ETF shares outstanding and creations/redemptions"]
+        missing_leverage = ["continuous SK hynix credit in KRW and issue-level forced sales", "daily listed units and gross ETF creations/redemptions"]
     else:
         leverage_verdict = "MIXED" if leverage_support else "UNKNOWN"
         leverage_confidence = "medium" if leverage_support else "low"
@@ -1503,6 +1510,9 @@ def hypothesis_audit(
     wall_street_verdict = "SUPPORTED" if (foreign5 or 0) > 0 and (institution5 or 0) > 0 else (
         "REJECTED" if (foreign5 or 0) < 0 and (institution5 or 0) <= 0 else "MIXED"
     )
+
+    if foreign5 is None or institution5 is None:
+        wall_street_verdict = "UNKNOWN"
 
     regime = hynix.get("regime")
     levels = technical.get("levels") or {}
@@ -1630,8 +1640,12 @@ def refresh_cache(config: Mapping[str, Any], cache: dict[str, Any], args: argpar
         errors["priceHistory"] = "missing fresh response: " + ", ".join(missing_prices)
 
     client = requests.Session()
+    memory_evidence.refresh_funds(updated, client, errors)
+    memory_evidence.refresh_issue_shares(updated, client, errors)
+    memory_evidence.refresh_market_history(updated, client, errors)
     korea_end = now.astimezone(KST).date()
-    korea_start = korea_end - dt.timedelta(days=90)
+    korea_lookback_days = max(30, int(getattr(args, "korea_lookback_days", 90)))
+    korea_start = korea_end - dt.timedelta(days=korea_lookback_days)
     for item in config.get("instruments") or []:
         code = item.get("naverCode")
         if not code:
@@ -1671,7 +1685,10 @@ def refresh_cache(config: Mapping[str, Any], cache: dict[str, Any], args: argpar
         credit_rows = parse_kofia_credit_payload(credit_payload)
         funds_rows = parse_kofia_funds_payload(funds_payload)
         if credit_rows and funds_rows:
-            updated["kofiaLeverage"] = {"credit": credit_rows, "funds": funds_rows}
+            for key, primary in (("credit", credit_rows), ("funds", funds_rows)):
+                dates = {row["date"] for row in primary}
+                previous = [r for r in updated["kofiaLeverage"].get(key, []) if r["date"] not in dates]
+                updated["kofiaLeverage"][key] = memory_evidence.merge_rows(previous, primary)
         else:
             errors["kofiaLeverage"] = "official response contained no usable rows"
     except Exception as exc:
@@ -1712,10 +1729,13 @@ def build_document(
         benchmark = benchmark_metrics.get(item.get("benchmark")) or {}
         metrics = technical_metrics(symbol, closed, live, finite(benchmark.get("ret5dPct")))
         flow = flow_summary((cache.get("investorFlow") or {}).get(symbol) or [], metrics.get("priceAsOf") or as_of)
+        reference = metrics.get("priceAsOf") or as_of or now.astimezone(KST).date().isoformat()
+        if flow:
+            flow["current"] = (dt.date.fromisoformat(reference) - dt.date.fromisoformat(flow["asOf"])).days <= 7
         regime = classify_regime(metrics)
         retail = (cache.get("retailActivity") or {}).get(symbol)
         options = validate_cached_option_summary((cache.get("options") or {}).get(symbol))
-        scores = score_symbol(metrics, flow, retail)
+        scores = score_symbol(metrics, flow if (flow or {}).get("current") else None, retail)
         symbols[symbol] = {
             **item,
             "technical": metrics,
@@ -1753,7 +1773,7 @@ def build_document(
     market_margin = kofia_leverage_summary(
         kofia.get("credit") or [], kofia.get("funds") or [], as_of or korea_price_as_of,
     )
-    leverage = leverage_summary(symbols, market_margin)
+    leverage = leverage_summary(symbols, market_margin if (market_margin or {}).get("current") else None)
     hypotheses = hypothesis_audit(symbols, leverage)
     us_date_candidates = [
         (row.get("technical") or {}).get("priceAsOf")
@@ -1772,12 +1792,14 @@ def build_document(
     us_as_of = max(filter(None, us_date_candidates), default=None)
     korea_as_of = max(filter(None, korea_date_candidates), default=None)
     market_as_of = as_of or us_as_of or korea_as_of or now.date().isoformat()
+    coverage = memory_evidence.evidence_coverage(cache, market_as_of)
     options_usable = sum(
         ((row.get("options") or {}).get("dataQuality") == "usable_proxy")
         for row in symbols.values()
     )
     research_grade = bool(
         symbols.get("000660.KS", {}).get("investorFlow")
+        and (symbols.get("000660.KS", {}).get("investorFlow") or {}).get("current")
         and (symbols.get("000660.KS", {}).get("technical") or {}).get("available")
     )
     # The two claims the user most wants to test still require stock-specific
@@ -1785,7 +1807,7 @@ def build_document(
     # advertise itself as an autonomous decision-grade signal.
     decision_grade = False
     data_gaps = []
-    if not market_margin:
+    if not (market_margin or {}).get("current"):
         data_gaps.append({
             "id": "korea_market_margin_credit",
             "severity": "critical_for_washout_claim",
@@ -1796,20 +1818,20 @@ def build_document(
         {
             "id": "sk_hynix_margin_credit",
             "severity": "material_for_stock_specific_claim",
-            "gap": "Market-wide KOFIA balances are connected, but current SK hynix-specific margin balances are not public in the feed.",
+            "gap": "Issue-level credit in shares and reported KRW balances have distinct coverage. A continuous daily KRW balance and forced-sale series is missing.",
             "upgradePath": "Use a licensed Korean broker/market data feed with issue-level credit balances.",
         },
         {
             "id": "leveraged_etf_shares",
             "severity": "critical_for_washout_claim",
-            "gap": "No daily leveraged-ETF shares outstanding, creation/redemption, or swap exposure.",
+            "gap": "Complete historical listed units and net assets, gross creations/redemptions and swap exposure remain unavailable.",
             "upgradePath": "Import issuer PCF/NAV/share-count history or a licensed ETF-flow feed.",
         },
         {
             "id": "dealer_inventory",
             "severity": "structurally_unobservable_publicly",
             "gap": "Open interest has no customer/dealer sign; public data cannot identify dealer net gamma or intent.",
-            "upgradePath": "Use OPRA-classified trade analytics/Trade Alert/LiveVol and retain scenario bounds rather than a certain sign.",
+            "upgradePath": "A signed, dated position book with opening balances and defined venue coverage is required.",
         },
         {
             "id": "us_retail_flow",
@@ -1840,7 +1862,7 @@ def build_document(
                 "source": "Yahoo Finance daily OHLCV",
                 "status": "source_specific_market_closes",
             },
-            "koreaInvestor": {"asOf": (symbols.get("000660.KS", {}).get("investorFlow") or {}).get("asOf"), "source": "Naver Finance KRX-derived table", "status": "secondary_source"},
+            "koreaInvestor": {"asOf": (symbols.get("000660.KS", {}).get("investorFlow") or {}).get("asOf"), "source": "Naver Finance KRX-derived table", "status": "secondary_source" if (symbols.get("000660.KS", {}).get("investorFlow") or {}).get("current") else "stale_or_missing"},
             "krxShort": {
                 "asOf": max(filter(None, [((row.get("krxShort") or {}).get("asOf")) for row in symbols.values()]), default=None),
                 "source": "KRX", "status": "official_transactions_and_threshold_balance",
@@ -1850,8 +1872,8 @@ def build_document(
                 "source": "KSD SEIBRO", "status": "official_stock_loan_balance",
             },
             "kofiaLeverage": {
-                "asOf": (market_margin or {}).get("asOf"), "source": "KOFIA FreeSIS",
-                "status": "official_market_wide_balance" if market_margin else "unavailable",
+                "asOf": (market_margin or {}).get("asOf"), "source": (market_margin or {}).get("source"),
+                "status": ("current" if market_margin.get("current") else "stale") if market_margin else "unavailable",
             },
             "finra": {"asOf": max(filter(None, [((row.get("finraShortVolume") or {}).get("asOf")) for row in symbols.values()]), default=None), "source": "FINRA", "status": "official_off_exchange_volume"},
             "options": {"usableSymbols": options_usable, "totalSymbols": len(US_OPTION_SYMBOLS), "status": "scenario_only"},
@@ -1874,6 +1896,8 @@ def build_document(
             "skHynixAdrParity": adr_parity(config, prices, symbols, now, as_of),
         },
         "hypotheses": hypotheses,
+        "evidenceCoverage": coverage,
+        "evidenceHistory": memory_evidence.daily_evidence(cache, market_as_of),
         "decision": {
             "labels": {symbol: (row.get("action") or {}).get("label") for symbol, row in symbols.items() if row.get("decisionSymbol")},
             "rule": "ALLOW_REVIEW requires a repaired daily trend and supportive absorption proxy; WATCH is not an entry instruction.",
@@ -2002,6 +2026,7 @@ def render_report(document: Mapping[str, Any]) -> str:
         f"- Stabilization: {parity.get('stabilizationCaveat') or 'unavailable'}",
     ])
 
+    lines.extend(memory_evidence.report_lines(document.get("evidenceCoverage")))
     lines.extend(["", "## Data Gaps", ""])
     for gap in document.get("dataGaps") or []:
         lines.append(f"- **{gap.get('id')}**: {gap.get('gap')} Upgrade: {gap.get('upgradePath')}")
@@ -2020,6 +2045,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--no-fetch", action="store_true", help="recompute from private cache without network")
     parser.add_argument("--skip-options", action="store_true", help="skip best-effort option-chain snapshot")
     parser.add_argument("--naver-pages", type=int, default=3)
+    parser.add_argument(
+        "--korea-lookback-days",
+        type=int,
+        default=90,
+        help="calendar-day lookback for KRX short-sale and KOFIA leverage series",
+    )
     return parser.parse_args(argv)
 
 

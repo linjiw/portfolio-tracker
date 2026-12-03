@@ -265,6 +265,192 @@ class ArtifactValidationTests(unittest.TestCase):
         self.assertFalse(health["decisionGrade"])
         self.assertIn("research-only", health["reason"])
 
+    def test_memory_leverage_is_compacted_and_visible_as_research_only(self):
+        payload = {
+            "schemaVersion": 1,
+            "generatedAt": "2026-07-09T20:00:00-07:00",
+            "asOf": "2026-07-09",
+            "latest": {
+                "score": 77.7,
+                "level": "HIGH",
+                "dataQuality": {"status": "PASS", "weightCoverage": 1.0},
+            },
+            "window": {"observations": 100},
+            "model": {"componentWeights": {"marginCrowding": 0.4}},
+            "timeSeries": [
+                {"date": f"2026-04-{(index % 28) + 1:02d}", "score": index % 101}
+                for index in range(100)
+            ],
+            "sourceCoverage": {
+                "priceHistory": {"^KS11": {"observations": 100}},
+                "fetchErrors": {"private-provider-detail": "must not reach browser"},
+            },
+            "dataGaps": ["No issue-level financing."],
+            "researchOnly": True,
+            "decisionGrade": False,
+        }
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "korea_memory_leverage_score.json"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+
+            doc, health = artifacts.load_artifact(td, "memoryLeverage", "2026-07-09")
+
+        self.assertIsNotNone(doc)
+        self.assertEqual("provisional", health["status"])
+        self.assertFalse(health["decisionGrade"])
+        self.assertEqual(77.7, doc["latest"]["score"])
+        self.assertLessEqual(len(doc["timeSeries"]), 72)
+        self.assertNotIn("fetchErrors", doc["sourceCoverage"])
+        self.assertIn("research-only", health["reason"])
+
+    def test_company_deep_dives_use_event_driven_quarterly_freshness(self):
+        payload = {
+            "schemaVersion": 1,
+            "generatedAt": "2026-07-15T06:45:00Z",
+            "asOfDate": "2026-07-14",
+            "researchAsOf": "2026-07-15T05:00:00Z",
+            "researchOnly": True,
+            "decisionGrade": False,
+            "summary": {"companyCount": 1},
+            "companies": [{"companyId": "asml"}],
+            "sources": [],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "company_deep_dives.json"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+
+            doc, health = artifacts.load_artifact(
+                td, "companyDeepDives", "2026-10-20"
+            )
+            self.assertIsNotNone(doc)
+            self.assertEqual("fresh", health["status"])
+            self.assertFalse(health["decisionGrade"])
+
+            _, stale_health = artifacts.load_artifact(
+                td, "companyDeepDives", "2026-10-23"
+            )
+            self.assertEqual("stale", stale_health["status"])
+            self.assertEqual(101, stale_health["ageCalendarDays"])
+
+    def test_company_deep_dive_compactor_strips_working_notes_and_excerpts(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "company_deep_dives.json"
+            path.write_text(json.dumps({
+                "schemaVersion": 1,
+                "generatedAt": "2026-07-15T06:45:00Z",
+                "asOfDate": "2026-07-14",
+                "researchAsOf": "2026-07-15T05:00:00Z",
+                "researchOnly": True,
+                "decisionGrade": False,
+                "summary": {"companyCount": 1, "internalNotes": "private"},
+                "companies": [{
+                    "companyId": "asml",
+                    "internalNotes": ["working note"],
+                    "evidence": [{
+                        "id": "ev1", "excerpt": "copyrighted quote",
+                        "sourceExcerpt": "another quote", "localPath": "/private/file.pdf",
+                    }],
+                }],
+                "sources": [{
+                    "id": "src1", "url": "https://example.com",
+                    "sourceExcerpts": ["not for browser"],
+                }],
+            }), encoding="utf-8")
+
+            doc, health = artifacts.load_artifact(
+                td, "companyDeepDives", "2026-07-14"
+            )
+
+        self.assertEqual("fresh", health["status"])
+        serialized = json.dumps(doc)
+        for private_key in (
+            "internalNotes", "localPath", "excerpt", "sourceExcerpt", "sourceExcerpts"
+        ):
+            self.assertNotIn(private_key, serialized)
+
+    def test_portfolio_valuation_validates_complete_research_only_contract(self):
+        security = {
+            "ticker": "AAA",
+            "method": {
+                "kind": "analyst-consensus", "fundamentalFairValue": False,
+            },
+            "spot": {"value": 100.0, "asOf": "2026-08-13"},
+            "technicals": {}, "officialFacts": {}, "financialScreen": {},
+            "dataQuality": {"level": "medium"},
+            "scenarios": [
+                {"case": "bear", "value": 90.0},
+                {"case": "base", "value": 120.0},
+                {"case": "bull", "value": 150.0},
+            ],
+            "zones": {
+                "buy": {"low": 90.0, "high": 96.0},
+                "trim": {"low": 120.0, "high": 135.0},
+            },
+            "gate": "REVIEW_ONLY", "limitations": [],
+        }
+        payload = {
+            "schemaVersion": 1,
+            "generatedAt": "2026-08-14T04:30:00Z",
+            "asOf": "2026-08-13", "priceAsOf": "2026-08-13",
+            "horizon": "12-18 months", "status": "draft_screen_grade",
+            "holdingSnapshot": {},
+            "methodology": {"fundamentalFairValue": False},
+            "coverage": {
+                "heldNonOptionCount": 1, "includedCount": 1,
+                "missingTickers": [], "analystScenarioCount": 1,
+            },
+            "securities": [security], "limitations": [],
+            "researchOnly": True, "decisionGrade": False,
+        }
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "portfolio_valuation.json"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+
+            doc, health = artifacts.load_artifact(
+                td, "portfolioValuation", "2026-08-13"
+            )
+
+        self.assertIsNotNone(doc)
+        self.assertEqual("fresh", health["status"])
+        self.assertFalse(health["decisionGrade"])
+        self.assertEqual(1, health["heldSecurityCount"])
+        self.assertEqual(1, health["analystScenarioCount"])
+
+    def test_portfolio_valuation_rejects_targets_on_fallback_rows(self):
+        payload = {
+            "schemaVersion": 1,
+            "generatedAt": "2026-08-14T04:30:00Z",
+            "asOf": "2026-08-13", "priceAsOf": "2026-08-13",
+            "horizon": "12-18 months", "status": "draft_screen_grade",
+            "holdingSnapshot": {},
+            "methodology": {"fundamentalFairValue": False},
+            "coverage": {
+                "heldNonOptionCount": 1, "includedCount": 1,
+                "missingTickers": [], "analystScenarioCount": 0,
+            },
+            "securities": [{
+                "ticker": "QQQ",
+                "method": {"kind": "technical-only", "fundamentalFairValue": False},
+                "spot": {}, "technicals": {}, "officialFacts": {},
+                "financialScreen": {}, "dataQuality": {},
+                "scenarios": [{"case": "base", "value": 800.0}],
+                "zones": {"buy": None, "trim": None},
+                "gate": "WATCH", "limitations": [],
+            }],
+            "limitations": [], "researchOnly": True, "decisionGrade": False,
+        }
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "portfolio_valuation.json"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+
+            doc, health = artifacts.load_artifact(
+                td, "portfolioValuation", "2026-08-13"
+            )
+
+        self.assertIsNone(doc)
+        self.assertEqual("invalid", health["status"])
+        self.assertIn("fallback method", health["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

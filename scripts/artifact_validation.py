@@ -76,6 +76,38 @@ ARTIFACT_SPECS = {
                      "dataGaps": list, "researchOnly": bool},
         "asOf": ("asOf",), "generatedAt": ("generatedAt",), "maxAgeDays": 3,
     },
+    "memoryLeverage": {
+        "path": "korea_memory_leverage_score.json", "versions": {1},
+        "required": {
+            "generatedAt": str, "asOf": str, "latest": dict,
+            "window": dict, "model": dict, "timeSeries": list,
+            "sourceCoverage": dict, "dataGaps": list, "researchOnly": bool,
+            "decisionGrade": bool,
+        },
+        "asOf": ("asOf",), "generatedAt": ("generatedAt",), "maxAgeDays": 3,
+    },
+    "companyDeepDives": {
+        "path": "company_deep_dives.json", "versions": {1},
+        "required": {"generatedAt": str, "asOfDate": str, "researchAsOf": str,
+                     "companies": list, "sources": list, "summary": dict,
+                     "researchOnly": bool, "decisionGrade": bool},
+        # Deep dives refresh after earnings or another material event. Around
+        # one quarter of age is therefore expected, unlike daily market feeds.
+        "asOf": ("asOfDate",), "generatedAt": ("generatedAt",), "maxAgeDays": 100,
+    },
+    "portfolioValuation": {
+        "path": "portfolio_valuation.json", "versions": {1},
+        "required": {
+            "generatedAt": str, "asOf": str, "priceAsOf": str,
+            "horizon": str, "status": str, "holdingSnapshot": dict,
+            "methodology": dict, "coverage": dict, "securities": list,
+            "limitations": list, "researchOnly": bool,
+            "decisionGrade": bool,
+        },
+        # Target packets and the portfolio marks they are compared with are a
+        # current planning screen, not an event-driven quarterly dossier.
+        "asOf": ("priceAsOf",), "generatedAt": ("generatedAt",), "maxAgeDays": 7,
+    },
 }
 
 
@@ -211,8 +243,47 @@ def compact_ai_watchlist(doc: dict) -> dict:
 def compact_close_vs_intraday(doc: dict) -> dict:
     keep = ("schemaVersion", "generatedAt", "asOf", "researchOnly", "decisionGrade",
             "decisionGradeReason", "source", "fetchMode", "fetchErrors",
-            "windows", "dataFreshness", "methodology", "universe")
+            "effectiveDataCutoff", "formingSessionExcluded", "windows", "dataFreshness", "methodology", "universe")
     return {key: copy.deepcopy(doc.get(key)) for key in keep if key in doc}
+
+
+def compact_memory_leverage(doc: dict) -> dict:
+    """Keep dashboard score history while dropping raw source payload detail."""
+    keep = (
+        "schemaVersion", "title", "generatedAt", "asOf", "window",
+        "definition", "researchOnly", "decisionGrade", "bands", "model",
+        "structuralLeverage", "latest", "dataGaps", "disclaimer", "evidenceCoverage",
+    )
+    compact = {key: copy.deepcopy(doc.get(key)) for key in keep if key in doc}
+    compact["timeSeries"] = _sample_series(
+        copy.deepcopy(doc.get("timeSeries") or []), max_points=72,
+    )
+    coverage = doc.get("sourceCoverage") or {}
+    compact["sourceCoverage"] = {
+        key: copy.deepcopy(coverage.get(key))
+        for key in (
+            "priceHistory", "kofiaLeverage", "investorFlow", "krxShort",
+            "securitiesLending", "note",
+        )
+        if key in coverage
+    }
+    return compact
+
+
+def compact_company_deep_dives(doc: dict) -> dict:
+    """Strip private working notes and source excerpts from the browser DTO."""
+    private_keys = {
+        "internalNotes", "localPath", "excerpt", "sourceExcerpt", "sourceExcerpts",
+    }
+
+    def walk(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {key: walk(item) for key, item in value.items() if key not in private_keys}
+        if isinstance(value, list):
+            return [walk(item) for item in value]
+        return copy.deepcopy(value)
+
+    return walk(doc)
 
 
 def compact_counterfactual(doc: Any) -> Any:
@@ -236,10 +307,83 @@ def compact_counterfactual(doc: Any) -> Any:
     return compact
 
 
+def _portfolio_valuation_error(doc: dict) -> str | None:
+    """Validate the browser-facing safety contract for valuation ranges.
+
+    The producer already performs a stricter calculation-time validation.  The
+    dashboard repeats the decision-critical subset here so a hand-edited or
+    partially written file cannot turn a technical/NAV fallback into a target
+    price, omit a held security, or relabel third-party consensus as fair value.
+    """
+    if doc.get("researchOnly") is not True or doc.get("decisionGrade") is not False:
+        return "portfolio valuation must remain research-only and non-decision-grade"
+    if doc.get("horizon") != "12-18 months":
+        return "portfolio valuation horizon must be 12-18 months"
+    methodology = doc.get("methodology") or {}
+    if methodology.get("fundamentalFairValue") is not False:
+        return "portfolio valuation must not claim internally modelled fundamental fair value"
+    securities = doc.get("securities") or []
+    coverage = doc.get("coverage") or {}
+    if coverage.get("heldNonOptionCount") != len(securities):
+        return "portfolio valuation does not cover every held non-option security"
+    if coverage.get("includedCount") != len(securities) or coverage.get("missingTickers"):
+        return "portfolio valuation coverage is incomplete"
+    tickers: list[str] = []
+    allowed_methods = {"analyst-consensus", "technical-only", "NAV-only", "unsupported"}
+    for index, row in enumerate(securities):
+        if not isinstance(row, dict):
+            return f"portfolio valuation security {index} must be an object"
+        ticker = row.get("ticker")
+        if not isinstance(ticker, str) or not ticker:
+            return f"portfolio valuation security {index} has no ticker"
+        tickers.append(ticker)
+        for field, expected in (
+            ("method", dict), ("spot", dict), ("technicals", dict),
+            ("officialFacts", dict), ("financialScreen", dict),
+            ("dataQuality", dict), ("scenarios", list), ("zones", dict),
+            ("gate", str), ("limitations", list),
+        ):
+            if not isinstance(row.get(field), expected):
+                return f"{ticker} has missing or invalid {field}"
+        method = row["method"].get("kind")
+        if method not in allowed_methods:
+            return f"{ticker} has unsupported valuation method {method!r}"
+        scenarios = row["scenarios"]
+        zones = row["zones"]
+        if method == "analyst-consensus":
+            if [item.get("case") for item in scenarios if isinstance(item, dict)] != [
+                "bear", "base", "bull",
+            ]:
+                return f"{ticker} analyst scenarios must be bear/base/bull"
+            values = [item.get("value") for item in scenarios]
+            if any(isinstance(value, bool) or not isinstance(value, (int, float)) for value in values):
+                return f"{ticker} analyst scenarios require numeric values"
+            if not values[0] <= values[1] <= values[2]:
+                return f"{ticker} analyst scenarios are not ordered"
+            for zone_name in ("buy", "trim"):
+                zone = zones.get(zone_name)
+                if not isinstance(zone, dict):
+                    return f"{ticker} {zone_name} zone is missing"
+                low, high = zone.get("low"), zone.get("high")
+                if (isinstance(low, bool) or isinstance(high, bool)
+                        or not isinstance(low, (int, float))
+                        or not isinstance(high, (int, float)) or low > high):
+                    return f"{ticker} {zone_name} zone is invalid"
+        elif scenarios or zones.get("buy") is not None or zones.get("trim") is not None:
+            return f"{ticker} fallback method must not publish targets or valuation zones"
+        if row["method"].get("fundamentalFairValue") is not False:
+            return f"{ticker} method must not be labelled fundamental fair value"
+    if len(tickers) != len(set(tickers)):
+        return "portfolio valuation tickers must be unique"
+    return None
+
+
 COMPACTORS = {
     "marketMass": compact_market_mass,
     "aiWatchlist": compact_ai_watchlist,
     "closeVsIntraday": compact_close_vs_intraday,
+    "companyDeepDives": compact_company_deep_dives,
+    "memoryLeverage": compact_memory_leverage,
 }
 
 
@@ -347,13 +491,15 @@ def load_artifact(out_dir: str | Path, key: str, reference_date: str | dt.date |
             status = "provisional"
         reasons.append("one or more close/intraday fetches failed")
     elif key == "aics":
-        validation = (((doc.get("backtest") or {}).get("historyValidation") or {}).get("status"))
+        history = (doc.get("backtest") or {}).get("historyValidation") or {}
+        validation = history.get("status")
+        available = validation == "available" and history.get("statisticalMetricsAvailable") is True
         health["validationStatus"] = validation
-        if validation and validation not in {"validated", "sufficient_history"}:
+        if validation and not available and validation not in {"validated", "sufficient_history"}:
             validation_decision_grade = False
             if status == "fresh":
                 status = "provisional"
-            reasons.append(f"AICS history validation is {validation}")
+            reasons.append(f"AICS history validation is {validation} · {history.get('evaluatedPairs', 0)}/{history.get('minimumEvaluatedPairs', 12)} evaluated periods")
     elif key == "momentumTop3":
         methodology = doc.get("methodology") or {}
         research_contract = (
@@ -376,11 +522,20 @@ def load_artifact(out_dir: str | Path, key: str, reference_date: str | dt.date |
         reasons.append("research-only: current-universe survivorship and in-sample strategy selection")
     elif key == "financialStatus":
         health["dataReviewCount"] = ((doc.get("counts") or {}).get("dataReview") or 0)
-    elif key == "memoryFlow" and doc.get("decisionGrade") is not True:
+    elif key == "portfolioValuation":
+        error = _portfolio_valuation_error(doc)
+        if error:
+            health.update(status="invalid", decisionGrade=False, reason=error)
+            return None, health
+        health["heldSecurityCount"] = len(doc.get("securities") or [])
+        health["analystScenarioCount"] = (doc.get("coverage") or {}).get(
+            "analystScenarioCount", 0
+        )
+    elif key in {"memoryFlow", "memoryLeverage"} and doc.get("decisionGrade") is not True:
         validation_decision_grade = False
         if status == "fresh":
             status = "provisional"
-        reasons.append("research-only: direct leverage-clearing and signed dealer inventory feeds are incomplete")
+        reasons.append("Daily KRW stock credit, gross fund flows and signed dealer positions are incomplete.")
 
     health["status"] = status
     health["decisionGrade"] = status == "fresh" and validation_decision_grade

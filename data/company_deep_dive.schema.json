@@ -1,0 +1,246 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://portfolio-tracker.local/schemas/company-deep-dive-v1.json",
+  "title": "Company Deep Dive Seed",
+  "description": "Evidence-linked, research-only company dossier used by scripts/company_deep_dive.py.",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "companyId",
+    "ticker",
+    "name",
+    "aliases",
+    "researchAsOf",
+    "market",
+    "researchOnly",
+    "decisionGrade",
+    "headline",
+    "thesis",
+    "financialSnapshots",
+    "kpis",
+    "guidanceBridge",
+    "opportunities",
+    "risks",
+    "relationships",
+    "scenarios",
+    "monitoring",
+    "evidence",
+    "sources"
+  ],
+  "properties": {
+    "schemaVersion": {"const": 1},
+    "companyId": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]*$"},
+    "ticker": {"type": "string", "minLength": 1},
+    "name": {"type": "string", "minLength": 1},
+    "aliases": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+    "researchAsOf": {"type": "string", "format": "date-time"},
+    "market": {
+      "type": "object",
+      "required": ["asOfDate", "currency", "priceIncluded"],
+      "properties": {
+        "asOfDate": {"type": "string", "format": "date"},
+        "currency": {"type": "string", "minLength": 3},
+        "priceIncluded": {"const": false}
+      },
+      "additionalProperties": false
+    },
+    "researchOnly": {"const": true},
+    "decisionGrade": {"const": false},
+    "headline": {"type": "string", "minLength": 1},
+    "thesis": {"$ref": "#/$defs/thesis"},
+    "financialSnapshots": {"type": "array", "items": {"$ref": "#/$defs/financialSnapshot"}},
+    "kpis": {"type": "array", "items": {"$ref": "#/$defs/kpi"}},
+    "guidanceBridge": {"type": "array", "items": {"$ref": "#/$defs/guidance"}},
+    "opportunities": {"type": "array", "items": {"$ref": "#/$defs/opportunityRisk"}},
+    "risks": {"type": "array", "items": {"$ref": "#/$defs/opportunityRisk"}},
+    "relationships": {"type": "array", "items": {"$ref": "#/$defs/relationship"}},
+    "scenarios": {"type": "array", "items": {"$ref": "#/$defs/scenario"}},
+    "monitoring": {"$ref": "#/$defs/monitoring"},
+    "evidence": {"type": "array", "items": {"$ref": "#/$defs/evidence"}},
+    "sources": {"type": "array", "items": {"$ref": "#/$defs/source"}},
+    "internalNotes": {}
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "evidenceIds": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {"type": "string", "minLength": 1}
+    },
+    "thesis": {
+      "type": "object",
+      "required": ["status", "summary", "baseCase", "keyOpportunity", "keyRisk", "confidence", "evidenceIds"],
+      "properties": {
+        "status": {"enum": ["upgraded", "supported", "watch", "challenged", "invalidated"]},
+        "summary": {"type": "string", "minLength": 1},
+        "baseCase": {"type": "string", "minLength": 1},
+        "keyOpportunity": {"type": "string", "minLength": 1},
+        "keyRisk": {"type": "string", "minLength": 1},
+        "confidence": {"enum": ["low", "medium", "high"]},
+        "evidenceIds": {"$ref": "#/$defs/evidenceIds"}
+      },
+      "additionalProperties": false
+    },
+    "metric": {
+      "type": "object",
+      "required": ["id", "label", "value", "unit"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "label": {"type": "string", "minLength": 1},
+        "value": {"type": ["number", "string"]},
+        "unit": {"type": "string", "minLength": 1}
+      },
+      "additionalProperties": false
+    },
+    "financialSnapshot": {
+      "type": "object",
+      "required": ["id", "period", "label", "kind", "metrics", "evidenceIds"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "period": {"type": "string", "minLength": 1},
+        "label": {"type": "string", "minLength": 1},
+        "kind": {"enum": ["reported", "derived"]},
+        "metrics": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/metric"}},
+        "evidenceIds": {"$ref": "#/$defs/evidenceIds"}
+      },
+      "additionalProperties": false
+    },
+    "kpi": {
+      "type": "object",
+      "required": ["id", "label", "value", "unit", "period", "comparison", "evidenceIds"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "label": {"type": "string", "minLength": 1},
+        "value": {"type": ["number", "string"]},
+        "unit": {"type": "string", "minLength": 1},
+        "period": {"type": "string", "minLength": 1},
+        "comparison": {"type": "string", "minLength": 1},
+        "evidenceIds": {"$ref": "#/$defs/evidenceIds"}
+      },
+      "additionalProperties": false
+    },
+    "guidance": {
+      "type": "object",
+      "required": ["id", "label", "prior", "current", "unit", "interpretation", "evidenceIds"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "label": {"type": "string", "minLength": 1},
+        "prior": {"type": ["string", "number", "null"]},
+        "current": {"type": ["string", "number"]},
+        "unit": {"type": "string", "minLength": 1},
+        "interpretation": {"type": "string", "minLength": 1},
+        "evidenceIds": {"$ref": "#/$defs/evidenceIds"}
+      },
+      "additionalProperties": false
+    },
+    "opportunityRisk": {
+      "type": "object",
+      "required": ["id", "title", "mechanism", "horizon", "indicators", "invalidation", "evidenceIds"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "title": {"type": "string", "minLength": 1},
+        "mechanism": {"type": "string", "minLength": 1},
+        "horizon": {"enum": ["near", "medium", "long"]},
+        "indicators": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+        "invalidation": {"type": "string", "minLength": 1},
+        "evidenceIds": {"$ref": "#/$defs/evidenceIds"}
+      },
+      "additionalProperties": false
+    },
+    "counterparty": {
+      "type": "object",
+      "required": ["companyId", "name", "ticker", "public"],
+      "properties": {
+        "companyId": {"type": "string", "minLength": 1},
+        "name": {"type": "string", "minLength": 1},
+        "ticker": {"type": ["string", "null"]},
+        "public": {"type": "boolean"}
+      },
+      "additionalProperties": false
+    },
+    "relationship": {
+      "type": "object",
+      "required": ["id", "layer", "counterparty", "role", "dependency", "opportunity", "risk", "substitutionDifficulty", "confidence", "evidenceIds"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "layer": {"enum": ["upstream", "downstream", "complement", "substitute"]},
+        "counterparty": {"$ref": "#/$defs/counterparty"},
+        "role": {"type": "string", "minLength": 1},
+        "dependency": {"type": "string", "minLength": 1},
+        "opportunity": {"type": "string", "minLength": 1},
+        "risk": {"type": "string", "minLength": 1},
+        "substitutionDifficulty": {"enum": ["low", "medium", "high", "not_applicable"]},
+        "confidence": {"enum": ["low", "medium", "high"]},
+        "evidenceIds": {"$ref": "#/$defs/evidenceIds"}
+      },
+      "additionalProperties": false
+    },
+    "scenario": {
+      "type": "object",
+      "required": ["id", "case", "title", "conditions", "implications", "indicators", "evidenceIds"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "case": {"enum": ["bull", "base", "bear"]},
+        "title": {"type": "string", "minLength": 1},
+        "conditions": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+        "implications": {"type": "string", "minLength": 1},
+        "indicators": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+        "evidenceIds": {"$ref": "#/$defs/evidenceIds"}
+      },
+      "additionalProperties": false
+    },
+    "monitorItem": {
+      "type": "object",
+      "required": ["id", "signal", "whyItMatters", "evidenceIds"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "signal": {"type": "string", "minLength": 1},
+        "whyItMatters": {"type": "string", "minLength": 1},
+        "evidenceIds": {"$ref": "#/$defs/evidenceIds"}
+      },
+      "additionalProperties": false
+    },
+    "monitoring": {
+      "type": "object",
+      "required": ["catalysts", "invalidationSignals", "openQuestions"],
+      "properties": {
+        "catalysts": {"type": "array", "items": {"$ref": "#/$defs/monitorItem"}},
+        "invalidationSignals": {"type": "array", "items": {"$ref": "#/$defs/monitorItem"}},
+        "openQuestions": {"type": "array", "items": {"$ref": "#/$defs/monitorItem"}}
+      },
+      "additionalProperties": false
+    },
+    "evidence": {
+      "type": "object",
+      "required": ["id", "type", "claim", "sourceIds", "locator"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "type": {"enum": ["reported_fact", "management_statement", "analyst_inference"]},
+        "claim": {"type": "string", "minLength": 1},
+        "sourceIds": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+        "locator": {"type": "string", "minLength": 1},
+        "excerpt": {"type": "string"},
+        "sourceExcerpt": {"type": "string"},
+        "localPath": {"type": "string"}
+      },
+      "additionalProperties": false
+    },
+    "source": {
+      "type": "object",
+      "required": ["id", "title", "url", "publisher", "publishedAt", "type"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "title": {"type": "string", "minLength": 1},
+        "url": {"type": "string", "pattern": "^https://"},
+        "publisher": {"type": "string", "minLength": 1},
+        "publishedAt": {"type": ["string", "null"], "format": "date"},
+        "type": {"enum": ["issuer_results", "issuer_presentation", "issuer_transcript", "issuer_annual_report", "issuer_story", "counterparty_filing", "counterparty_release", "product_documentation"]},
+        "excerpt": {"type": "string"},
+        "sourceExcerpt": {"type": "string"},
+        "localPath": {"type": "string"}
+      },
+      "additionalProperties": false
+    }
+  }
+}

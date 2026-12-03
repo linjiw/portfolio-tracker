@@ -15,6 +15,11 @@ Those files are local runtime data and are ignored by Git.
 - Realized/unrealized P&L views, cost-basis path, trade markers, and option cash
   flow summaries.
 - Risk, concentration, behavior, journal, and trend-execution views.
+- A pre-trade review compares the selected holding with SPY and with similar
+  buys or sells in the imported history. It uses the previous close for each
+  historical decision, groups same-day fills, and shows a five-session relative
+  return only in aggregate after three observed dates. The journal keeps the
+  investor’s thesis and invalidation level on the device.
 - QQQ/TQQQ market-sentinel and intraday tape workflows.
 - Rolling 1/2/3-month close-versus-open, range-midpoint, VWAP-proxy, and
   closing-bucket diagnostics for the current portfolio and QQQ.

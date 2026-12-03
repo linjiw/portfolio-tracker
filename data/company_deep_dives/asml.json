@@ -1,0 +1,1391 @@
+{
+  "schemaVersion": 1,
+  "companyId": "asml",
+  "ticker": "ASML",
+  "name": "ASML Holding N.V.",
+  "aliases": [
+    "ASML Holding",
+    "ASML ADR"
+  ],
+  "researchAsOf": "2026-08-14T04:09:08Z",
+  "market": {
+    "asOfDate": "2026-08-13",
+    "currency": "USD",
+    "priceIncluded": false
+  },
+  "researchOnly": true,
+  "decisionGrade": false,
+  "headline": "Q2 upgraded the operating thesis through installed-base growth and higher 2026 guidance, while the required second-half ramp, cash conversion and concentrated supply chain remain the key checks.",
+  "thesis": {
+    "status": "upgraded",
+    "summary": "ASML remains the critical lithography bottleneck for leading-edge logic and memory. Q2 broadened the opportunity from new-system shipments to a higher-margin installed-base upgrade flywheel.",
+    "baseCase": "ASML delivers within its raised 2026 range, installed-base sales remain resilient, and High-NA adoption expands gradually rather than all at once.",
+    "keyOpportunity": "AI-driven logic and HBM/DRAM intensity increases EUV demand while software-led upgrades monetize the growing installed base.",
+    "keyRisk": "The raised outlook requires a steep H2 shipment and acceptance ramp through a supply chain with critical single-source dependencies.",
+    "confidence": "high",
+    "evidenceIds": [
+      "ev_q2_results",
+      "ev_guidance_raise",
+      "ev_business_outlook",
+      "ev_h2_math",
+      "ev_zeiss_dependency",
+      "pf_asml_ev_health_score_20260807"
+    ]
+  },
+  "financialSnapshots": [
+    {
+      "id": "snapshot_q1_2026",
+      "period": "2026-Q1",
+      "label": "Q1 2026 reported",
+      "kind": "reported",
+      "metrics": [
+        {
+          "id": "q1_revenue",
+          "label": "Net sales",
+          "value": 8766.9,
+          "unit": "EUR million"
+        },
+        {
+          "id": "q1_system_sales",
+          "label": "System sales",
+          "value": 6279.4,
+          "unit": "EUR million"
+        },
+        {
+          "id": "q1_ibm_sales",
+          "label": "Installed-base management sales",
+          "value": 2487.5,
+          "unit": "EUR million"
+        },
+        {
+          "id": "q1_gross_margin",
+          "label": "Gross margin",
+          "value": 53.0,
+          "unit": "percent"
+        },
+        {
+          "id": "q1_operating_margin",
+          "label": "Operating margin",
+          "value": 36.0,
+          "unit": "percent"
+        },
+        {
+          "id": "q1_net_income",
+          "label": "Net income",
+          "value": 2756.7,
+          "unit": "EUR million"
+        },
+        {
+          "id": "q1_eps",
+          "label": "Basic EPS",
+          "value": 7.15,
+          "unit": "EUR"
+        },
+        {
+          "id": "q1_system_units",
+          "label": "Lithography systems sold",
+          "value": 79,
+          "unit": "units"
+        },
+        {
+          "id": "q1_operating_cash_flow",
+          "label": "Operating cash flow",
+          "value": -2185.6,
+          "unit": "EUR million"
+        }
+      ],
+      "evidenceIds": [
+        "ev_q1_results"
+      ]
+    },
+    {
+      "id": "snapshot_q2_2026",
+      "period": "2026-Q2",
+      "label": "Q2 2026 reported",
+      "kind": "reported",
+      "metrics": [
+        {
+          "id": "pf_asml_fundamental_health_score",
+          "label": "Fundamental health score",
+          "value": 88.0,
+          "unit": "0-100 derived research score"
+        },
+        {
+          "id": "q2_revenue",
+          "label": "Net sales",
+          "value": 9326.5,
+          "unit": "EUR million"
+        },
+        {
+          "id": "q2_system_sales",
+          "label": "System sales",
+          "value": 6564.8,
+          "unit": "EUR million"
+        },
+        {
+          "id": "q2_ibm_sales",
+          "label": "Installed-base management sales",
+          "value": 2761.7,
+          "unit": "EUR million"
+        },
+        {
+          "id": "q2_gross_margin",
+          "label": "Gross margin",
+          "value": 54.0,
+          "unit": "percent"
+        },
+        {
+          "id": "q2_operating_margin",
+          "label": "Operating margin",
+          "value": 37.1,
+          "unit": "percent"
+        },
+        {
+          "id": "q2_net_income",
+          "label": "Net income",
+          "value": 2917.6,
+          "unit": "EUR million"
+        },
+        {
+          "id": "q2_eps",
+          "label": "Basic EPS",
+          "value": 7.59,
+          "unit": "EUR"
+        },
+        {
+          "id": "q2_system_units",
+          "label": "Lithography systems sold",
+          "value": 91,
+          "unit": "units"
+        },
+        {
+          "id": "q2_operating_cash_flow",
+          "label": "Operating cash flow",
+          "value": 1703.0,
+          "unit": "EUR million"
+        }
+      ],
+      "evidenceIds": [
+        "ev_q2_results",
+        "pf_asml_ev_health_score_20260807"
+      ]
+    },
+    {
+      "id": "snapshot_h1_2026",
+      "period": "2026-H1",
+      "label": "H1 2026 reported",
+      "kind": "reported",
+      "metrics": [
+        {
+          "id": "h1_revenue",
+          "label": "Net sales",
+          "value": 18093.4,
+          "unit": "EUR million"
+        },
+        {
+          "id": "h1_system_sales",
+          "label": "System sales",
+          "value": 12844.2,
+          "unit": "EUR million"
+        },
+        {
+          "id": "h1_ibm_sales",
+          "label": "Installed-base management sales",
+          "value": 5249.2,
+          "unit": "EUR million"
+        },
+        {
+          "id": "h1_gross_margin",
+          "label": "Gross margin",
+          "value": 53.5,
+          "unit": "percent"
+        },
+        {
+          "id": "h1_net_income",
+          "label": "Net income",
+          "value": 5674.3,
+          "unit": "EUR million"
+        },
+        {
+          "id": "h1_operating_cash_flow",
+          "label": "Operating cash flow",
+          "value": -482.5,
+          "unit": "EUR million"
+        }
+      ],
+      "evidenceIds": [
+        "ev_q2_results"
+      ]
+    }
+  ],
+  "kpis": [
+    {
+      "id": "kpi_q2_revenue_qoq",
+      "label": "Q2 revenue growth",
+      "value": 6.4,
+      "unit": "percent",
+      "period": "2026-Q2",
+      "comparison": "QoQ",
+      "evidenceIds": [
+        "ev_q1_results",
+        "ev_q2_results"
+      ]
+    },
+    {
+      "id": "kpi_q2_ibm_qoq",
+      "label": "Q2 installed-base sales growth",
+      "value": 11.0,
+      "unit": "percent",
+      "period": "2026-Q2",
+      "comparison": "QoQ",
+      "evidenceIds": [
+        "ev_q1_results",
+        "ev_q2_results",
+        "ev_installed_base_math"
+      ]
+    },
+    {
+      "id": "kpi_q2_ibm_yoy",
+      "label": "Q2 installed-base sales growth",
+      "value": 31.8,
+      "unit": "percent",
+      "period": "2026-Q2",
+      "comparison": "YoY",
+      "evidenceIds": [
+        "ev_q2_results",
+        "ev_installed_base_math"
+      ]
+    },
+    {
+      "id": "kpi_q2_receivables_qoq",
+      "label": "Accounts receivable growth",
+      "value": 64.7,
+      "unit": "percent",
+      "period": "2026-Q2",
+      "comparison": "QoQ",
+      "evidenceIds": [
+        "ev_cash_conversion"
+      ]
+    },
+    {
+      "id": "kpi_h1_free_cash_flow",
+      "label": "Derived free cash flow",
+      "value": -1290.9,
+      "unit": "EUR million",
+      "period": "2026-H1",
+      "comparison": "Operating cash flow less PP&E and intangible purchases",
+      "evidenceIds": [
+        "ev_cash_conversion"
+      ]
+    },
+    {
+      "id": "kpi_h2_sales_required",
+      "label": "H2 sales required at FY midpoint",
+      "value": 25906.6,
+      "unit": "EUR million",
+      "period": "2026-H2",
+      "comparison": "Derived from €44bn midpoint less H1 sales",
+      "evidenceIds": [
+        "ev_h2_math"
+      ]
+    },
+    {
+      "id": "kpi_q3_sales_midpoint",
+      "label": "Q3 sales guidance midpoint",
+      "value": 11500.0,
+      "unit": "EUR million",
+      "period": "2026-Q3",
+      "comparison": "Midpoint of €11–12bn management range",
+      "evidenceIds": [
+        "ev_q3_guidance"
+      ]
+    },
+    {
+      "id": "kpi_q4_sales_implied",
+      "label": "Implied Q4 sales at FY midpoint",
+      "value": 14406.6,
+      "unit": "EUR million",
+      "period": "2026-Q4",
+      "comparison": "€44bn FY midpoint less H1 actual and Q3 midpoint",
+      "evidenceIds": [
+        "ev_h2_math"
+      ]
+    }
+  ],
+  "guidanceBridge": [
+    {
+      "id": "guide_q2_sales",
+      "label": "Q2 net sales",
+      "prior": "€8.4–9.0bn",
+      "current": "€9.3265bn actual",
+      "unit": "EUR",
+      "interpretation": "Actual sales exceeded the April range by €326.5m at the high end.",
+      "evidenceIds": [
+        "ev_q1_guidance",
+        "ev_q2_results"
+      ]
+    },
+    {
+      "id": "guide_q2_margin",
+      "label": "Q2 gross margin",
+      "prior": "51–52%",
+      "current": "54.0% actual",
+      "unit": "percent",
+      "interpretation": "Installed-base upgrades and mix lifted the result two percentage points above the prior ceiling.",
+      "evidenceIds": [
+        "ev_q1_guidance",
+        "ev_q2_results",
+        "ev_business_outlook"
+      ]
+    },
+    {
+      "id": "guide_fy_sales",
+      "label": "FY2026 net sales",
+      "prior": "€36–40bn",
+      "current": "€43–45bn",
+      "unit": "EUR",
+      "interpretation": "The midpoint increased from €38bn to €44bn.",
+      "evidenceIds": [
+        "ev_q1_guidance",
+        "ev_guidance_raise"
+      ]
+    },
+    {
+      "id": "guide_fy_margin",
+      "label": "FY2026 gross margin",
+      "prior": "51–53%",
+      "current": "54–56%",
+      "unit": "percent",
+      "interpretation": "The midpoint increased by three percentage points.",
+      "evidenceIds": [
+        "ev_q1_guidance",
+        "ev_guidance_raise"
+      ]
+    },
+    {
+      "id": "guide_q3_sales",
+      "label": "Q3 2026 net sales",
+      "prior": null,
+      "current": "€11–12bn",
+      "unit": "EUR",
+      "interpretation": "The range requires a material sequential shipment and acceptance ramp.",
+      "evidenceIds": [
+        "ev_q3_guidance",
+        "ev_h2_math"
+      ]
+    }
+  ],
+  "opportunities": [
+    {
+      "id": "opp_installed_base",
+      "title": "Installed-base upgrade flywheel",
+      "mechanism": "Software-led productivity upgrades monetize the expanding fleet with attractive mix and limited machine time.",
+      "horizon": "near",
+      "indicators": [
+        "Installed-base sales growth",
+        "Upgrade contribution to gross margin",
+        "Fleet utilization"
+      ],
+      "invalidation": "Installed-base growth normalizes without replacement from system sales.",
+      "evidenceIds": [
+        "ev_q2_results",
+        "ev_business_outlook",
+        "ev_installed_base_math"
+      ]
+    },
+    {
+      "id": "opp_ai_lithography",
+      "title": "AI logic and memory lithography intensity",
+      "mechanism": "Leading-edge logic, HBM and advanced DRAM require more advanced patterning and support EUV and immersion demand.",
+      "horizon": "medium",
+      "indicators": [
+        "Memory and advanced-logic system sales",
+        "Customer leading-edge capex",
+        "EUV layer adoption"
+      ],
+      "invalidation": "Customer capex or advanced-node ramps are deferred broadly.",
+      "evidenceIds": [
+        "ev_business_outlook",
+        "ev_tsmc_demand",
+        "ev_samsung_demand",
+        "ev_hynix_demand",
+        "ev_micron_demand"
+      ]
+    },
+    {
+      "id": "opp_capacity",
+      "title": "2027–2028 capacity conversion",
+      "mechanism": "Higher low-NA EUV and immersion output capacity can convert longer-dated demand into revenue if supplier readiness and customer fabs align.",
+      "horizon": "medium",
+      "indicators": [
+        "EUV and immersion output",
+        "Supplier capacity milestones",
+        "Bookings and cancellations"
+      ],
+      "invalidation": "Capacity is installed but customer demand or supplier throughput fails to support utilization.",
+      "evidenceIds": [
+        "ev_capacity_plan",
+        "ev_external_bom"
+      ]
+    },
+    {
+      "id": "opp_high_na",
+      "title": "High-NA platform adoption",
+      "mechanism": "Fewer masks and process steps on suitable layers can improve customer economics while raising ASML system value.",
+      "horizon": "long",
+      "indicators": [
+        "Customer production-layer qualification",
+        "Tool availability and throughput",
+        "Repeat High-NA orders"
+      ],
+      "invalidation": "Customers indefinitely prefer multi-patterning because High-NA economics or maturity do not clear.",
+      "evidenceIds": [
+        "ev_intel_high_na",
+        "ev_q1_roadmap"
+      ]
+    }
+  ],
+  "risks": [
+    {
+      "id": "risk_h2_execution",
+      "title": "Second-half execution and cash conversion",
+      "mechanism": "Raised guidance depends on a steep H2 shipment, installation and customer-acceptance ramp while H1 cash conversion lagged earnings.",
+      "horizon": "near",
+      "indicators": [
+        "Q3 revenue and gross margin",
+        "Receivables",
+        "Operating cash flow",
+        "Immersion shipments"
+      ],
+      "invalidation": "Q3 execution and working-capital normalization demonstrate the ramp is on track.",
+      "evidenceIds": [
+        "ev_q3_guidance",
+        "ev_cash_conversion",
+        "ev_h2_math"
+      ]
+    },
+    {
+      "id": "risk_zeiss",
+      "title": "Critical optics single-source dependency",
+      "mechanism": "Carl Zeiss SMT is the sole supplier of critical optics; a prolonged supply loss could halt ASML's business.",
+      "horizon": "near",
+      "indicators": [
+        "ZEISS capacity and delivery commentary",
+        "ASML supplier financing",
+        "EUV output delays"
+      ],
+      "invalidation": "Durable redundancy or qualified alternative capacity is demonstrated.",
+      "evidenceIds": [
+        "ev_zeiss_dependency"
+      ]
+    },
+    {
+      "id": "risk_concentration_controls",
+      "title": "Customer, geography and export-control concentration",
+      "mechanism": "A small number of customers drive sales, while licensing changes can restrict systems and service revenue in China.",
+      "horizon": "medium",
+      "indicators": [
+        "Top-customer concentration",
+        "China revenue mix",
+        "License scope",
+        "Service restrictions"
+      ],
+      "invalidation": "Demand diversifies while licensing remains stable across the installed base.",
+      "evidenceIds": [
+        "ev_customer_concentration",
+        "ev_export_china"
+      ]
+    },
+    {
+      "id": "risk_high_na_timing",
+      "title": "High-NA timing and economics",
+      "mechanism": "Technical qualification does not guarantee broad production adoption; customers can delay purchases or use selective multi-pattern alternatives.",
+      "horizon": "long",
+      "indicators": [
+        "Production-layer adoption",
+        "Customer cost-per-wafer claims",
+        "Competing pattern-shaping deployments"
+      ],
+      "invalidation": "Multiple customers qualify High-NA in high-volume manufacturing and place repeat orders.",
+      "evidenceIds": [
+        "ev_intel_high_na",
+        "ev_amat_sculpta",
+        "ev_canon_nil"
+      ]
+    }
+  ],
+  "relationships": [
+    {
+      "id": "rel_zeiss",
+      "layer": "upstream",
+      "counterparty": {
+        "companyId": "carl_zeiss_smt",
+        "name": "Carl Zeiss SMT",
+        "ticker": null,
+        "public": false
+      },
+      "role": "Sole supplier of critical lithography optics; ASML owns 24.9%.",
+      "dependency": "Essential and single-source for core optical modules.",
+      "opportunity": "EUV and High-NA capacity expansion increases optics demand.",
+      "risk": "A prolonged supply interruption could effectively stop ASML production.",
+      "substitutionDifficulty": "high",
+      "confidence": "high",
+      "evidenceIds": [
+        "ev_zeiss_dependency"
+      ]
+    },
+    {
+      "id": "rel_trumpf",
+      "layer": "upstream",
+      "counterparty": {
+        "companyId": "trumpf",
+        "name": "TRUMPF",
+        "ticker": null,
+        "public": false
+      },
+      "role": "High-power laser partner in the EUV light-source chain.",
+      "dependency": "Critical source-module competence with long qualification cycles.",
+      "opportunity": "Higher EUV throughput and output capacity pull laser demand.",
+      "risk": "Laser ramp or reliability issues can constrain system throughput.",
+      "substitutionDifficulty": "high",
+      "confidence": "high",
+      "evidenceIds": [
+        "ev_trumpf_dependency"
+      ]
+    },
+    {
+      "id": "rel_vdl",
+      "layer": "upstream",
+      "counterparty": {
+        "companyId": "vdl",
+        "name": "VDL Group",
+        "ticker": null,
+        "public": false
+      },
+      "role": "One of ASML's largest suppliers across complex modules and manufacturing.",
+      "dependency": "Important scaled manufacturing partner.",
+      "opportunity": "System-capacity expansion supports supplier volume.",
+      "risk": "Supplier ramp quality and timing can affect ASML output.",
+      "substitutionDifficulty": "high",
+      "confidence": "high",
+      "evidenceIds": [
+        "ev_vdl_supplier"
+      ]
+    },
+    {
+      "id": "rel_vat",
+      "layer": "upstream",
+      "counterparty": {
+        "companyId": "vat_group",
+        "name": "VAT Group",
+        "ticker": "VACN",
+        "public": true
+      },
+      "role": "Ultra-clean vacuum components used in advanced semiconductor equipment environments.",
+      "dependency": "Qualified vacuum performance is important, but ASML does not disclose a sole-source status.",
+      "opportunity": "Advanced lithography capacity raises vacuum-content demand.",
+      "risk": "This is an indirect supplier proxy rather than a pure ASML exposure.",
+      "substitutionDifficulty": "medium",
+      "confidence": "medium",
+      "evidenceIds": [
+        "ev_vat_supplier"
+      ]
+    },
+    {
+      "id": "rel_jenoptik",
+      "layer": "upstream",
+      "counterparty": {
+        "companyId": "jenoptik",
+        "name": "Jenoptik",
+        "ticker": "JEN",
+        "public": true
+      },
+      "role": "Optical and micro-optical ASML supplier disclosed by Jenoptik.",
+      "dependency": "Qualified optical components support the supply chain.",
+      "opportunity": "Lithography capacity expansion can support component demand.",
+      "risk": "Customer concentration and program timing can amplify volatility.",
+      "substitutionDifficulty": "medium",
+      "confidence": "high",
+      "evidenceIds": [
+        "ev_jenoptik_supplier"
+      ]
+    },
+    {
+      "id": "rel_tsmc",
+      "layer": "downstream",
+      "counterparty": {
+        "companyId": "tsmc",
+        "name": "Taiwan Semiconductor Manufacturing Co.",
+        "ticker": "TSM",
+        "public": true
+      },
+      "role": "Leading-edge foundry customer and major adopter of advanced lithography.",
+      "dependency": "ASML demand depends on TSMC node timing and fab utilization; TSMC depends on ASML for leading-edge patterning.",
+      "opportunity": "N2 and advanced-node capacity expansion increases EUV demand.",
+      "risk": "Capex timing, node economics and Taiwan geopolitical exposure can defer demand.",
+      "substitutionDifficulty": "high",
+      "confidence": "high",
+      "evidenceIds": [
+        "ev_tsmc_demand"
+      ]
+    },
+    {
+      "id": "rel_intel",
+      "layer": "downstream",
+      "counterparty": {
+        "companyId": "intel",
+        "name": "Intel",
+        "ticker": "INTC",
+        "public": true
+      },
+      "role": "Earliest High-NA adopter; selected Intel 18A product layers have been qualified.",
+      "dependency": "High-NA learning and production economics are linked to Intel's ramp.",
+      "opportunity": "Successful production qualification can accelerate broader High-NA adoption.",
+      "risk": "Yield, product wins and capital constraints may delay utilization.",
+      "substitutionDifficulty": "high",
+      "confidence": "high",
+      "evidenceIds": [
+        "ev_intel_high_na"
+      ]
+    },
+    {
+      "id": "rel_samsung",
+      "layer": "downstream",
+      "counterparty": {
+        "companyId": "samsung_electronics",
+        "name": "Samsung Electronics",
+        "ticker": "005930.KS",
+        "public": true
+      },
+      "role": "EUV user across foundry and advanced memory.",
+      "dependency": "Demand follows advanced-node utilization, yield and memory investment.",
+      "opportunity": "2nm/1.4nm, HBM and advanced DRAM support lithography intensity.",
+      "risk": "Foundry utilization or memory-cycle weakness can shift tool timing.",
+      "substitutionDifficulty": "high",
+      "confidence": "high",
+      "evidenceIds": [
+        "ev_samsung_demand"
+      ]
+    },
+    {
+      "id": "rel_hynix",
+      "layer": "downstream",
+      "counterparty": {
+        "companyId": "sk_hynix",
+        "name": "SK hynix",
+        "ticker": "000660.KS",
+        "public": true
+      },
+      "role": "Advanced-memory customer and first commercial recipient of an EXE:5200B High-NA system.",
+      "dependency": "Lithography demand is tied to HBM and advanced-DRAM capacity.",
+      "opportunity": "HBM and DRAM scaling can sustain EUV intensity.",
+      "risk": "Memory pricing and capex cyclicality can produce shipment volatility.",
+      "substitutionDifficulty": "high",
+      "confidence": "high",
+      "evidenceIds": [
+        "ev_hynix_demand"
+      ]
+    },
+    {
+      "id": "rel_micron",
+      "layer": "downstream",
+      "counterparty": {
+        "companyId": "micron",
+        "name": "Micron Technology",
+        "ticker": "MU",
+        "public": true
+      },
+      "role": "EUV DRAM adopter beginning with 1-gamma and expanding at 1-delta.",
+      "dependency": "Adoption pace depends on yield, fab readiness and memory economics.",
+      "opportunity": "Higher equipment spending and wider EUV deployment support demand.",
+      "risk": "Cycle reversal or yield delays can defer tool requirements.",
+      "substitutionDifficulty": "high",
+      "confidence": "high",
+      "evidenceIds": [
+        "ev_micron_demand"
+      ]
+    },
+    {
+      "id": "rel_kla",
+      "layer": "complement",
+      "counterparty": {
+        "companyId": "kla",
+        "name": "KLA",
+        "ticker": "KLAC",
+        "public": true
+      },
+      "role": "Inspection and metrology complement to advanced lithography process control.",
+      "dependency": "More complex patterning requires independent defect inspection and process control.",
+      "opportunity": "More advanced layers can increase both lithography and inspection intensity.",
+      "risk": "Process-control spending may not move in lockstep with ASML system shipments.",
+      "substitutionDifficulty": "not_applicable",
+      "confidence": "medium",
+      "evidenceIds": [
+        "ev_kla_complement"
+      ]
+    },
+    {
+      "id": "rel_amat",
+      "layer": "substitute",
+      "counterparty": {
+        "companyId": "applied_materials",
+        "name": "Applied Materials",
+        "ticker": "AMAT",
+        "public": true
+      },
+      "role": "Sculpta pattern-shaping can remove selected EUV double-patterning exposures.",
+      "dependency": "Substitution is layer-specific and still depends on the broader patterning flow.",
+      "opportunity": "Lower patterning cost can improve customer scaling economics.",
+      "risk": "Successful deployment can reduce incremental EUV exposure demand on selected layers.",
+      "substitutionDifficulty": "medium",
+      "confidence": "high",
+      "evidenceIds": [
+        "ev_amat_sculpta"
+      ]
+    },
+    {
+      "id": "rel_canon",
+      "layer": "substitute",
+      "counterparty": {
+        "companyId": "canon",
+        "name": "Canon",
+        "ticker": "7751.T",
+        "public": true
+      },
+      "role": "Nanoimprint lithography is a strategic alternative for selected patterning applications.",
+      "dependency": "Commercial substitution depends on defectivity, overlay, throughput and ecosystem maturity.",
+      "opportunity": "A viable alternate process can expand the overall patterning toolkit.",
+      "risk": "Long-duration adoption could challenge selected lithography use cases.",
+      "substitutionDifficulty": "high",
+      "confidence": "medium",
+      "evidenceIds": [
+        "ev_canon_nil"
+      ]
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "scenario_bull",
+      "case": "bull",
+      "title": "Capacity and installed-base flywheels reinforce each other",
+      "conditions": [
+        "Q3 and Q4 execution lands near the upper half of guidance",
+        "Cash conversion normalizes",
+        "2027–2028 EUV capacity converts into firm demand",
+        "Multiple customers advance High-NA production use"
+      ],
+      "implications": "Growth broadens across systems, service and upgrades, with mix and utilization supporting margins.",
+      "indicators": [
+        "Revenue and gross margin versus guidance",
+        "Operating cash flow",
+        "Repeat High-NA orders",
+        "Bookings and cancellations"
+      ],
+      "evidenceIds": [
+        "ev_guidance_raise",
+        "ev_capacity_plan",
+        "ev_business_outlook",
+        "ev_intel_high_na"
+      ]
+    },
+    {
+      "id": "scenario_base",
+      "case": "base",
+      "title": "Raised guidance is delivered with gradual High-NA adoption",
+      "conditions": [
+        "FY2026 results remain inside the new range",
+        "Installed-base growth moderates but remains positive",
+        "Customer node ramps continue",
+        "High-NA remains selective"
+      ],
+      "implications": "ASML compounds through its existing EUV and immersion franchise while High-NA remains a longer-duration option.",
+      "indicators": [
+        "Installed-base growth",
+        "Logic and memory mix",
+        "Customer leading-edge capex",
+        "2027 capacity utilization"
+      ],
+      "evidenceIds": [
+        "ev_guidance_raise",
+        "ev_business_outlook",
+        "ev_tsmc_demand",
+        "ev_hynix_demand"
+      ]
+    },
+    {
+      "id": "scenario_bear",
+      "case": "bear",
+      "title": "The steep ramp encounters customer, control or supply-chain friction",
+      "conditions": [
+        "Shipments or acceptances move out of H2",
+        "Receivables remain elevated",
+        "Export controls reduce systems or service scope",
+        "A critical supplier misses capacity milestones"
+      ],
+      "implications": "Revenue timing slips, working capital remains weak and fixed-cost absorption pressures margins.",
+      "indicators": [
+        "Guidance revisions",
+        "Receivables and cash flow",
+        "License restrictions",
+        "ZEISS and supplier delivery commentary"
+      ],
+      "evidenceIds": [
+        "ev_h2_math",
+        "ev_cash_conversion",
+        "ev_export_china",
+        "ev_zeiss_dependency"
+      ]
+    }
+  ],
+  "monitoring": {
+    "catalysts": [
+      {
+        "id": "monitor_q3_execution",
+        "signal": "Q3 sales of €11–12bn and gross margin of 55–57%",
+        "whyItMatters": "This is the first hard checkpoint for the H2 ramp.",
+        "evidenceIds": [
+          "ev_q3_guidance",
+          "ev_h2_math"
+        ]
+      },
+      {
+        "id": "monitor_capacity",
+        "signal": "Progress toward about 65 low-NA EUV systems in 2026 and higher 2027–2028 capacity",
+        "whyItMatters": "Supplier readiness must translate planned capacity into shipped and accepted tools.",
+        "evidenceIds": [
+          "ev_capacity_plan"
+        ]
+      },
+      {
+        "id": "monitor_high_na",
+        "signal": "Additional customer production-layer qualifications and repeat High-NA orders",
+        "whyItMatters": "This converts technical promise into an adoption curve.",
+        "evidenceIds": [
+          "ev_intel_high_na",
+          "ev_q1_roadmap"
+        ]
+      }
+    ],
+    "invalidationSignals": [
+      {
+        "id": "monitor_cash",
+        "signal": "Receivables stay elevated and operating cash flow fails to recover",
+        "whyItMatters": "Persistent divergence from earnings would challenge the quality of the ramp.",
+        "evidenceIds": [
+          "ev_cash_conversion"
+        ]
+      },
+      {
+        "id": "monitor_pushouts",
+        "signal": "Order cancellations, customer pushouts or shipment delays increase",
+        "whyItMatters": "FY guidance and 2027 capacity economics depend on converting demand into acceptances.",
+        "evidenceIds": [
+          "ev_h2_math",
+          "ev_bookings_gap"
+        ]
+      },
+      {
+        "id": "monitor_supply",
+        "signal": "ZEISS, laser or other critical-module delays constrain output",
+        "whyItMatters": "External sourcing and single-source competence create nonlinear production risk.",
+        "evidenceIds": [
+          "ev_external_bom",
+          "ev_zeiss_dependency",
+          "ev_trumpf_dependency"
+        ]
+      },
+      {
+        "id": "monitor_controls",
+        "signal": "Export controls narrow system or installed-base service permissions",
+        "whyItMatters": "China remains material to revenue and fleet monetization.",
+        "evidenceIds": [
+          "ev_export_china"
+        ]
+      }
+    ],
+    "openQuestions": [
+      {
+        "id": "question_bookings",
+        "signal": "What are current net bookings, cancellations and backlog by technology?",
+        "whyItMatters": "The Q1/Q2 releases describe strong demand without supplying a numeric bookings bridge.",
+        "evidenceIds": [
+          "ev_bookings_gap"
+        ]
+      },
+      {
+        "id": "question_ibm_repeatability",
+        "signal": "How much of the installed-base upside is repeatable software and upgrade revenue?",
+        "whyItMatters": "Repeatability determines whether Q2 is a durable margin flywheel or a timing benefit.",
+        "evidenceIds": [
+          "ev_business_outlook",
+          "ev_installed_base_math"
+        ]
+      },
+      {
+        "id": "question_china",
+        "signal": "What system and service mix underlies the approximately 20% FY China outlook?",
+        "whyItMatters": "The mix determines sensitivity to new license restrictions.",
+        "evidenceIds": [
+          "ev_export_china"
+        ]
+      },
+      {
+        "id": "question_high_na_economics",
+        "signal": "Which customer layers clear High-NA cost-per-wafer and throughput hurdles?",
+        "whyItMatters": "Qualification alone does not establish broad production adoption.",
+        "evidenceIds": [
+          "ev_intel_high_na",
+          "ev_amat_sculpta",
+          "ev_canon_nil"
+        ]
+      }
+    ]
+  },
+  "evidence": [
+    {
+      "id": "ev_q1_results",
+      "type": "reported_fact",
+      "claim": "Q1 2026 net sales were €8,766.9m, installed-base sales €2,487.5m, gross margin 53.0%, net income €2,756.7m and operating cash flow negative €2,185.6m.",
+      "sourceIds": [
+        "src_q1_financials"
+      ],
+      "locator": "Quarterly statements of operations, ratios and cash flows"
+    },
+    {
+      "id": "ev_q1_guidance",
+      "type": "management_statement",
+      "claim": "In April ASML guided Q2 sales to €8.4–9.0bn at 51–52% gross margin and FY2026 sales to €36–40bn at 51–53% gross margin.",
+      "sourceIds": [
+        "src_q1_release",
+        "src_q1_presentation"
+      ],
+      "locator": "Q1 outlook"
+    },
+    {
+      "id": "ev_q1_roadmap",
+      "type": "management_statement",
+      "claim": "ASML described higher low-NA EUV throughput and potential High-NA reductions in masks and process steps on suitable layers.",
+      "sourceIds": [
+        "src_q1_presentation",
+        "src_q1_transcript"
+      ],
+      "locator": "Technology roadmap and investor-call discussion"
+    },
+    {
+      "id": "ev_q2_results",
+      "type": "reported_fact",
+      "claim": "Q2 2026 net sales were €9,326.5m, installed-base sales €2,761.7m, gross margin 54.0%, net income €2,917.6m and operating cash flow €1,703.0m; H1 net sales were €18,093.4m.",
+      "sourceIds": [
+        "src_q2_financials"
+      ],
+      "locator": "Summary statements of operations, ratios and cash flows"
+    },
+    {
+      "id": "ev_guidance_raise",
+      "type": "management_statement",
+      "claim": "ASML raised FY2026 guidance to €43–45bn sales and 54–56% gross margin.",
+      "sourceIds": [
+        "src_q2_release",
+        "src_q2_presentation"
+      ],
+      "locator": "2026 outlook"
+    },
+    {
+      "id": "ev_q3_guidance",
+      "type": "management_statement",
+      "claim": "Q3 guidance is €11–12bn sales, approximately €2.9bn installed-base sales and 55–57% gross margin.",
+      "sourceIds": [
+        "src_q2_release",
+        "src_q2_presentation"
+      ],
+      "locator": "Q3 outlook"
+    },
+    {
+      "id": "ev_business_outlook",
+      "type": "management_statement",
+      "claim": "ASML expects about 25% advanced-logic growth, about 75% memory growth, about 45% EUV growth, more than 30% installed-base growth, and highlighted software-led upgrade margin contribution.",
+      "sourceIds": [
+        "src_q2_release",
+        "src_q2_presentation"
+      ],
+      "locator": "Business line and end-market outlook"
+    },
+    {
+      "id": "ev_capacity_plan",
+      "type": "management_statement",
+      "claim": "ASML plans about 65 low-NA EUV systems of 2026 capacity, roughly 30% more capacity for 2027, and is investigating another increase for 2028 alongside immersion capacity expansion.",
+      "sourceIds": [
+        "src_q2_release",
+        "src_q2_presentation"
+      ],
+      "locator": "Capacity and longer-term demand discussion"
+    },
+    {
+      "id": "ev_installed_base_math",
+      "type": "analyst_inference",
+      "claim": "Q2 installed-base sales grew 11.0% QoQ and 31.8% YoY and represented 29.6% of Q2 revenue, making it the main sequential growth contributor.",
+      "sourceIds": [
+        "src_q1_financials",
+        "src_q2_financials"
+      ],
+      "locator": "Derived from quarterly net service and field option sales"
+    },
+    {
+      "id": "ev_cash_conversion",
+      "type": "analyst_inference",
+      "claim": "H1 free cash flow was approximately negative €1,290.9m after PP&E and intangible purchases, while Q2 receivables rose 64.7% QoQ to €7,252.6m.",
+      "sourceIds": [
+        "src_q2_financials"
+      ],
+      "locator": "Derived from H1 cash flow and Q1/Q2 balance sheets"
+    },
+    {
+      "id": "ev_h2_math",
+      "type": "analyst_inference",
+      "claim": "At the €44bn FY midpoint, ASML must generate about €25,906.6m in H2; using the €11.5bn Q3 midpoint implies about €14,406.6m in Q4.",
+      "sourceIds": [
+        "src_q2_financials",
+        "src_q2_release"
+      ],
+      "locator": "Derived from reported H1 sales and management guidance"
+    },
+    {
+      "id": "ev_bookings_gap",
+      "type": "analyst_inference",
+      "claim": "The Q1 and Q2 result materials do not provide a numeric bookings or updated backlog table, leaving order conversion and cancellations as an evidence gap before Q2 Q&A.",
+      "sourceIds": [
+        "src_q1_release",
+        "src_q2_release",
+        "src_q2_presentation"
+      ],
+      "locator": "Disclosure review of result materials"
+    },
+    {
+      "id": "ev_external_bom",
+      "type": "reported_fact",
+      "claim": "ASML sources roughly 80% of its bill of materials externally and manages a concentrated set of critical suppliers.",
+      "sourceIds": [
+        "src_asml_annual",
+        "src_asml_supply_chain"
+      ],
+      "locator": "Supply-chain strategy and risk discussion"
+    },
+    {
+      "id": "ev_zeiss_dependency",
+      "type": "reported_fact",
+      "claim": "Carl Zeiss SMT is ASML's sole supplier of critical optics, ASML owns 24.9%, and ASML says prolonged loss of supply would effectively cease its business.",
+      "sourceIds": [
+        "src_asml_annual"
+      ],
+      "locator": "Risk factors and equity-method investment notes"
+    },
+    {
+      "id": "ev_trumpf_dependency",
+      "type": "reported_fact",
+      "claim": "TRUMPF supplies high-power laser technology within the EUV light-source chain.",
+      "sourceIds": [
+        "src_asml_euv_story"
+      ],
+      "locator": "EUV critical-module partner description"
+    },
+    {
+      "id": "ev_vdl_supplier",
+      "type": "reported_fact",
+      "claim": "ASML describes VDL as one of its largest suppliers and a long-term partner in complex modules and manufacturing.",
+      "sourceIds": [
+        "src_asml_vdl"
+      ],
+      "locator": "Supplier partnership story"
+    },
+    {
+      "id": "ev_vat_supplier",
+      "type": "analyst_inference",
+      "claim": "VAT's ultra-clean vacuum products are exposed to advanced semiconductor equipment requirements, making VAT a supplier proxy rather than a disclosed ASML pure-play.",
+      "sourceIds": [
+        "src_vat_vacuum"
+      ],
+      "locator": "Ultra-clean vacuum product discussion"
+    },
+    {
+      "id": "ev_jenoptik_supplier",
+      "type": "reported_fact",
+      "claim": "Jenoptik's 2025 annual report identifies ASML in its customer and optical-solutions context.",
+      "sourceIds": [
+        "src_jenoptik_annual"
+      ],
+      "locator": "Customer and segment discussion"
+    },
+    {
+      "id": "ev_tsmc_demand",
+      "type": "management_statement",
+      "claim": "TSMC expects 2026 capex toward the high end of $52–56bn and continues N2 and advanced-node expansion.",
+      "sourceIds": [
+        "src_tsmc_q1"
+      ],
+      "locator": "Q1 2026 investor-call capex and technology discussion"
+    },
+    {
+      "id": "ev_intel_high_na",
+      "type": "management_statement",
+      "claim": "ASML says selected Intel 18A product layers have qualified on High-NA while wider customer adoption discussions continue.",
+      "sourceIds": [
+        "src_q2_presentation"
+      ],
+      "locator": "High-NA customer update"
+    },
+    {
+      "id": "ev_samsung_demand",
+      "type": "management_statement",
+      "claim": "Samsung reported advanced-node utilization and continued 2nm, 1.4nm and HBM investment priorities.",
+      "sourceIds": [
+        "src_samsung_q1"
+      ],
+      "locator": "Semiconductor outlook"
+    },
+    {
+      "id": "ev_hynix_demand",
+      "type": "management_statement",
+      "claim": "SK hynix plans higher 2026 investment including EUV equipment and has introduced a commercial EXE:5200B High-NA system at M16.",
+      "sourceIds": [
+        "src_hynix_q1",
+        "src_hynix_high_na"
+      ],
+      "locator": "Investment outlook and High-NA announcement"
+    },
+    {
+      "id": "ev_micron_demand",
+      "type": "management_statement",
+      "claim": "Micron expects approximately $27bn FY2026 capex, higher FY2027 equipment spending, and broader EUV use after the 1-gamma node.",
+      "sourceIds": [
+        "src_micron_q3"
+      ],
+      "locator": "Prepared remarks and capex outlook"
+    },
+    {
+      "id": "ev_kla_complement",
+      "type": "analyst_inference",
+      "claim": "KLA wafer inspection and metrology are complementary process-control functions as patterning complexity increases; this does not establish direct shipment correlation with ASML.",
+      "sourceIds": [
+        "src_kla_inspection",
+        "src_q2_presentation"
+      ],
+      "locator": "Wafer inspection product scope and ASML patterning roadmap"
+    },
+    {
+      "id": "ev_amat_sculpta",
+      "type": "reported_fact",
+      "claim": "Applied Materials says Sculpta pattern shaping can reduce selected EUV double-patterning steps.",
+      "sourceIds": [
+        "src_amat_sculpta"
+      ],
+      "locator": "Pattern-shaping product announcement"
+    },
+    {
+      "id": "ev_canon_nil",
+      "type": "reported_fact",
+      "claim": "Canon continues commercial development of nanoimprint lithography for selected semiconductor patterning applications.",
+      "sourceIds": [
+        "src_canon_nil"
+      ],
+      "locator": "Nanoimprint lithography announcement"
+    },
+    {
+      "id": "ev_customer_concentration",
+      "type": "reported_fact",
+      "claim": "ASML's largest customer represented 23.9% of 2025 sales; the top two represented 38%, and four customers above 10% together represented 61.2%.",
+      "sourceIds": [
+        "src_asml_annual"
+      ],
+      "locator": "Customer concentration note"
+    },
+    {
+      "id": "ev_export_china",
+      "type": "management_statement",
+      "claim": "ASML expects China to represent approximately 20% of 2026 sales and identifies export-license restrictions as a material systems and service risk.",
+      "sourceIds": [
+        "src_q2_release",
+        "src_asml_annual"
+      ],
+      "locator": "Geographic outlook and export-control risk factors"
+    },
+    {
+      "id": "pf_asml_ev_health_score_20260807",
+      "type": "analyst_inference",
+      "claim": "The official-earnings health score is 88.0, using 30% profitability, 30% free cash flow, 25% growth and 15% balance sheet.",
+      "sourceIds": [
+        "src_q1_release"
+      ],
+      "locator": "Derived research score from latest official results"
+    }
+  ],
+  "sources": [
+    {
+      "id": "src_q1_release",
+      "title": "ASML Financial Results Q1 2026",
+      "url": "https://ourbrand.asml.com/asset/6ec62875-6d6a-4ec5-a4d7-43f59ce8e5c5/ASML-Press-Release-Financial-Results-Q1-2026.pdf",
+      "publisher": "ASML",
+      "publishedAt": "2026-04-15",
+      "type": "issuer_results"
+    },
+    {
+      "id": "src_q1_financials",
+      "title": "ASML Financial Statements US GAAP Q1 2026",
+      "url": "https://ourbrand.asml.com/asset/3f4235e1-ad38-4af8-a39b-de0d39cb71d1/Financial-statements-US-GAAP-Q1-2026.pdf",
+      "publisher": "ASML",
+      "publishedAt": "2026-04-15",
+      "type": "issuer_results"
+    },
+    {
+      "id": "src_q1_presentation",
+      "title": "ASML Investor Relations Presentation Q1 2026",
+      "url": "https://ourbrand.asml.com/asset/d7b914e6-fdd1-4262-b805-d80f3efcb39a/2026_04_15_Presentation-Investor-Relations-Q1-2026.pdf",
+      "publisher": "ASML",
+      "publishedAt": "2026-04-15",
+      "type": "issuer_presentation"
+    },
+    {
+      "id": "src_q1_transcript",
+      "title": "ASML Investor Call Transcript Q1 2026",
+      "url": "https://ourbrand.asml.com/asset/8e1f7393-33dd-4737-a436-cfe1b68cc577/2026_04_15-ASML-Transcript-investor-call-Q1-2026.pdf",
+      "publisher": "ASML",
+      "publishedAt": "2026-04-15",
+      "type": "issuer_transcript"
+    },
+    {
+      "id": "src_q2_release",
+      "title": "ASML Financial Results Q2 2026",
+      "url": "https://www.asml.com/en/news/press-releases/2026/q2-2026-financial-results",
+      "publisher": "ASML",
+      "publishedAt": "2026-07-15",
+      "type": "issuer_results"
+    },
+    {
+      "id": "src_q2_financials",
+      "title": "ASML Financial Statements US GAAP Q2 2026",
+      "url": "https://ourbrand.asml.com/asset/ffeb8813-403b-49df-83c0-01aae7533dd6/Financial-statements-US-GAAP-Q2-2026.pdf",
+      "publisher": "ASML",
+      "publishedAt": "2026-07-15",
+      "type": "issuer_results"
+    },
+    {
+      "id": "src_q2_presentation",
+      "title": "ASML Investor Relations Presentation Q2 2026",
+      "url": "https://ourbrand.asml.com/asset/9078cf4d-91fd-4dd9-a5d5-d1caab6dc046/2026_07_15_Presentation-Investor-Relations-Q2-2026.pdf",
+      "publisher": "ASML",
+      "publishedAt": "2026-07-15",
+      "type": "issuer_presentation"
+    },
+    {
+      "id": "src_asml_annual",
+      "title": "ASML Annual Report 2025 based on US GAAP",
+      "url": "https://ourbrand.asml.com/m/71076aaad607de4d/original/asml-2025-annual-report-based-on-us-gaap.pdf",
+      "publisher": "ASML",
+      "publishedAt": null,
+      "type": "issuer_annual_report"
+    },
+    {
+      "id": "src_asml_supply_chain",
+      "title": "Six ingredients for a robust supply chain",
+      "url": "https://www.asml.com/en/news/stories/2023/6-ingredients-robust-supply-chain",
+      "publisher": "ASML",
+      "publishedAt": null,
+      "type": "issuer_story"
+    },
+    {
+      "id": "src_asml_euv_story",
+      "title": "Making EUV: from lab to fab",
+      "url": "https://www.asml.com/en/news/stories/2022/making-euv-lab-to-fab",
+      "publisher": "ASML",
+      "publishedAt": null,
+      "type": "issuer_story"
+    },
+    {
+      "id": "src_asml_vdl",
+      "title": "Working together, growing together",
+      "url": "https://www.asml.com/news/stories/2024/working-together-growing-together",
+      "publisher": "ASML",
+      "publishedAt": null,
+      "type": "issuer_story"
+    },
+    {
+      "id": "src_vat_vacuum",
+      "title": "Ultra-clean vacuum: VAT perfects particle management",
+      "url": "https://www.vatgroup.com/news/product-news/ultra-clean-vacuum-vat-perfects-particle-management",
+      "publisher": "VAT Group",
+      "publishedAt": null,
+      "type": "product_documentation"
+    },
+    {
+      "id": "src_jenoptik_annual",
+      "title": "Jenoptik Annual Report 2025",
+      "url": "https://www.jenoptik.com/-/media/websitedocuments/ir/berichte-und-tabellen/2025/online/en/jenoptik-annual-report-2025.pdf",
+      "publisher": "Jenoptik",
+      "publishedAt": null,
+      "type": "counterparty_filing"
+    },
+    {
+      "id": "src_tsmc_q1",
+      "title": "TSMC Q1 2026 Transcript",
+      "url": "https://investor.tsmc.com/chinese/encrypt/files/encrypt_file/reports/2026-04/3cef85204275f94fd111485cfdf4adb3c0263c45/TSMC%201Q26%20Transcript.pdf",
+      "publisher": "TSMC",
+      "publishedAt": null,
+      "type": "counterparty_filing"
+    },
+    {
+      "id": "src_samsung_q1",
+      "title": "Samsung Electronics Announces First Quarter 2026 Results",
+      "url": "https://news.samsung.com/global/samsung-electronics-announces-first-quarter-2026-results",
+      "publisher": "Samsung Electronics",
+      "publishedAt": null,
+      "type": "counterparty_release"
+    },
+    {
+      "id": "src_hynix_q1",
+      "title": "SK hynix Q1 2026 Business Results",
+      "url": "https://news.skhynix.com/q1-2026-business-results/",
+      "publisher": "SK hynix",
+      "publishedAt": null,
+      "type": "counterparty_release"
+    },
+    {
+      "id": "src_hynix_high_na",
+      "title": "SK hynix introduces commercial High-NA EUV",
+      "url": "https://news.skhynix.com/sk-hynix-introduces-industrys-first-commercial-high-na-euv/",
+      "publisher": "SK hynix",
+      "publishedAt": null,
+      "type": "counterparty_release"
+    },
+    {
+      "id": "src_micron_q3",
+      "title": "Micron Fiscal Q3 2026 Prepared Remarks",
+      "url": "https://investors.micron.com/static-files/631b1a32-5537-46ae-8f40-82e42fc79dfe",
+      "publisher": "Micron Technology",
+      "publishedAt": null,
+      "type": "counterparty_filing"
+    },
+    {
+      "id": "src_kla_inspection",
+      "title": "Wafer inspection",
+      "url": "https://www.kla.com/products/chip-manufacturing/wafer-inspection",
+      "publisher": "KLA",
+      "publishedAt": null,
+      "type": "product_documentation"
+    },
+    {
+      "id": "src_amat_sculpta",
+      "title": "Applied Materials pattern-shaping technology reduces EUV double patterning",
+      "url": "https://ir.appliedmaterials.com/news-releases/news-release-details/applied-materials-innovative-pattern-shaping-technology-reduces",
+      "publisher": "Applied Materials",
+      "publishedAt": null,
+      "type": "counterparty_release"
+    },
+    {
+      "id": "src_canon_nil",
+      "title": "Canon nanoimprint semiconductor manufacturing equipment announcement",
+      "url": "https://global.canon/en/news/2024/20240926.html",
+      "publisher": "Canon",
+      "publishedAt": "2024-09-26",
+      "type": "counterparty_release"
+    }
+  ]
+}

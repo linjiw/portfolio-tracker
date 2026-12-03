@@ -188,8 +188,10 @@ class PublicBundleTests(unittest.TestCase):
             self.assertGreater(len(series), 400)
             start = date.fromisoformat(series[0]["date"])
             end = date.fromisoformat(series[-1]["date"])
+            generated = date.fromisoformat(self.study["generatedDate"])
             self.assertGreaterEqual((end - start).days, 3648)
-            self.assertEqual(end.isoformat(), "2026-07-10")
+            self.assertLessEqual(end, generated)
+            self.assertLessEqual((generated - end).days, 7)
             years = (end - start).days / 365.25
             endpoint_cagr = (series[-1]["nav"] / series[0]["nav"]) ** (1 / years) - 1
             metrics = strategy["metrics"]

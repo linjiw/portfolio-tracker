@@ -1,5 +1,6 @@
 import datetime as dt
 import importlib.util
+import json
 import pathlib
 import sys
 
@@ -19,8 +20,63 @@ def ok_status(rows=1):
 def test_classify_omits_funds_and_private_exposure():
     assert fin.classify_omission({"sym": "QQQ", "name": "INVESCO QQQ TR", "assetClass": "宽基指数ETF"})
     assert fin.classify_omission({"sym": "SOXQ", "name": "INVESCO EXCHANGE-TRADED FD TR", "assetClass": "个股"})
+    assert fin.classify_omission({"sym": "TQQQ", "name": "PROSHARES ULTRAPRO QQQ", "assetClass": "杠杆"})
     assert fin.classify_omission({"sym": "SPCX", "name": "SPACE EXPL TECHNOLOGIES CORP CL A", "assetClass": "个股"}) is None
     assert fin.classify_omission({"sym": "NVDA", "name": "NVIDIA CORPORATION COM", "assetClass": "个股"}) is None
+
+
+def test_fund_research_enriches_omitted_without_becoming_company_score(tmp_path):
+    research_path = tmp_path / "fund_research.json"
+    research_path.write_text(json.dumps({
+        "schemaVersion": 1,
+        "asOfDate": "2026-08-07",
+        "methodology": {"name": "test"},
+        "funds": [{
+            "ticker": "QQQ",
+            "structureScore": 88,
+            "primarySource": "https://example.com/qqq",
+            "productType": "index_etf",
+            "researchSummaryCn": "基金产品研究",
+        }],
+    }), encoding="utf-8")
+    research = fin.load_fund_research(research_path)
+    payload = {"stocks": [
+        {"sym": "QQQ", "name": "INVESCO QQQ TR", "held": True, "value": 80,
+         "assetClass": "宽基指数ETF"},
+        {"sym": "NVDA", "name": "NVIDIA", "held": True, "value": 20,
+         "assetClass": "个股"},
+    ]}
+
+    companies, omitted = fin.portfolio_rows(payload, fund_research=research)
+
+    assert [row["sym"] for row in companies] == ["NVDA"]
+    assert omitted[0]["productResearch"]["structureScore"] == 88
+    assert omitted[0]["portfolioWeightPct"] == 80.0
+
+
+def test_fund_research_preserves_dated_broker_fields_and_rejects_inconsistent_scores(tmp_path):
+    weights = {"cost": 0.4, "structure": 0.6}
+    nav = {"value": 10.0, "currency": "USD", "asOfDate": "2025-01-02",
+           "source": "broker_position_snapshot", "usage": "same_day_portfolio_valuation_only"}
+    fund = {"ticker": "PLAN2065", "primarySource": "https://example.org/fund", "components": {"cost": 100, "structure": 50},
+            "structureScore": 70, "brokerNav": nav, "publicTicker": None,
+            "marketData": {"yahooTicker": None}, "shareClass": None, "expenseRatioPct": None}
+    file = tmp_path / "fund_research.json"
+    file.write_text(json.dumps({"schemaVersion": 1, "methodology": {"weights": weights},
+                                "funds": [fund, {**fund, "ticker": "BAD", "structureScore": 95}]}))
+    research = fin.load_fund_research(file)
+    assert research["byTicker"] == {"PLAN2065": fund}
+    assert fin.load_fund_research(tmp_path / "absent.json") == {}
+
+
+def test_target_date_fund_is_omitted_by_identifier_name_or_asset_class():
+    rows = [
+        {"sym": "02315N857", "name": "02315N857", "assetClass": "个股"},
+        {"sym": "PLAN2065", "name": "VANGUARD TARGET 2065", "assetClass": "个股"},
+        {"sym": "PLAN", "name": "Retirement wrapper", "assetClass": "目标日期基金"},
+    ]
+
+    assert all(fin.classify_omission(row) for row in rows)
 
 
 def test_compute_earnings_prefers_calendar_timing_for_next_date():

@@ -63,8 +63,8 @@ except ValueError:
 
 WIKI = {
     "SPX": ("https://en.wikipedia.org/wiki/List_of_S%26P_500_companies", "Symbol"),
-    "NDX": ("https://en.wikipedia.org/wiki/Nasdaq-100", "Ticker"),
-    "DJIA": ("https://en.wikipedia.org/wiki/Dow_Jones_Industrial_Average", "Symbol"),
+    "NDX": ("https://en.wikipedia.org/wiki/List_of_NASDAQ-100_companies", "Ticker"),
+    "DJIA": ("https://en.wikipedia.org/wiki/List_of_Dow_Jones_Industrial_Average_companies", "Symbol"),
 }
 UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) portfolio-tracker/1.0"}
 
@@ -1240,7 +1240,7 @@ svg text{fill:var(--mut);font-size:10px}.hold{font-weight:600}
 <div class="sub" id="sub"></div>
 <div class="warn">⚠️ <b>仅研究 / Decision Grade: NO</b>。宇宙使用今日指数成分，且三组参数来自同一段历史上的 40 变体筛选；绝对收益和策略排名都不是样本外证据。</div>
 <div class="warn" id="datawarn"></div>
-<div class="card" id="chartcard"><h2>8年净值曲线(对数轴)</h2><div id="legend"></div><div id="chart"></div></div>
+<div class="card" id="chartcard"><h2>回测净值曲线（对数轴）</h2><div id="legend"></div><div id="chart"></div></div>
 <div id="planmount"></div>
 <div class="grid" id="cards"></div>
 <div class="card"><h2>策略对比总表</h2><table class="cmp" id="cmp"></table></div>
@@ -1281,7 +1281,7 @@ return `<div class="bar" title="${esc(mo)}: ${v}%"><i style="height:${h}px;backg
 return `<div class="card"><h2 style="color:${C[s.id]||'var(--mut)'}">${esc(s.label)}</h2>
 <div class="role">${esc(s.id)} · 回看 ${s.lookback_months} 月 · Top${s.top_n} 等权 · 月调仓 · ${esc(s.role)}</div>
 <div class="kpis">
-<div class="kpi pos"><b>${fmt(m.total_x)}x</b><span>8年总倍数</span></div>
+<div class="kpi pos"><b>${fmt(m.total_x)}x</b><span>回测总倍数</span></div>
 <div class="kpi pos"><b>${fmt(m.cagr_pct)}%</b><span>CAGR</span></div>
 <div class="kpi neg"><b>${fmt(m.max_dd_pct)}%</b><span>最大回撤</span></div>
 <div class="kpi"><b>${fmt(m.sharpe)}</b><span>Sharpe</span></div></div>

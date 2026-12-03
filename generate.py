@@ -19,6 +19,8 @@ derived from the two CSV files at run time. See docs/METHODOLOGY.md for methodol
 """
 import csv, re, json, glob, os, sys, argparse, datetime, math, hashlib
 
+from scripts.decision_replay import build_decision_replay
+
 try:
     from scripts.artifact_validation import load_artifact, compact_counterfactual
     from scripts.artifact_io import atomic_write_json, atomic_write_text
@@ -179,6 +181,7 @@ def _colmap(header):
         elif h.startswith("price"): idx["price"] = i
         elif h == "quantity": idx["qty"] = i
         elif h.startswith("amount"): idx["amount"] = i
+        elif h == "settlement date": idx["settlement"] = i
     return idx
 
 
@@ -194,12 +197,24 @@ def _history_action_metadata(action, is_option, side):
     """
     upper = str(action or "").upper()
     if is_option:
+        # Preserve Fidelity's explicit opening/closing provenance.  A BUY is
+        # not necessarily an opening long (it can close a short), so side alone
+        # cannot safely reconstruct a spread when a contract is reused.
+        position_effect = None
+        if "OPENING TRANSACTION" in upper:
+            position_effect = "OPEN"
+        elif "CLOSING TRANSACTION" in upper:
+            position_effect = "CLOSE"
         if "EXPIRED" in upper:
-            return {"actionType": "EXPIRED"}
+            return {"actionType": "EXPIRED", "positionEffect": "TERMINAL"}
         if "ASSIGNED" in upper:
-            return {"actionType": "ASSIGNED"}
+            return {"actionType": "ASSIGNED", "positionEffect": "TERMINAL"}
         if "EXERCISED" in upper:
-            return {"actionType": "EXERCISED"}
+            return {"actionType": "EXERCISED", "positionEffect": "TERMINAL"}
+        meta = {"actionType": "TRADE" if side in ("BUY", "SELL") else "OTHER"}
+        if position_effect:
+            meta["positionEffect"] = position_effect
+        return meta
     else:
         if "ASSIGNED" in upper:
             return {"actionType": "OPTION_SETTLEMENT", "settlementType": "ASSIGNED"}
@@ -298,9 +313,20 @@ def parse_history(path):
                 qty = abs(fnum(r[cmap["qty"]])) if "qty" in cmap else 0.0
                 price = fnum(r[cmap["price"]]) if "price" in cmap else 0.0
                 amt = fnum(amount_raw)
+            settlement_date = None
+            if "settlement" in cmap and cmap["settlement"] < len(r):
+                settlement_raw = r[cmap["settlement"]].strip()
+                if settlement_raw:
+                    settlement_date = parse_broker_date(settlement_raw)
+                    if settlement_date is None:
+                        raise ValueError(
+                            f"{source_name} row {row_number}: invalid settlement date "
+                            f"{settlement_raw!r}")
             rec = {"date": d, "side": side, "qty": qty,
                    "price": price, "amount": amt,
                    "account": account}
+            if settlement_date:
+                rec["settlementDate"] = settlement_date
             rec.update(_history_action_metadata(action, is_opt, side))
             if is_opt:
                 opt_txns[sym].append(rec)
@@ -405,8 +431,12 @@ def parse_portfolio(path):
         gain_raw = row["total gain/loss dollar"]
         gain = (_optional_position_number(gain_raw, "position total gain", source, row_number)
                 if gain_raw not in ("", "--") else round(val - cost, 2))
+        description = str(row.get("description") or "").strip()
         data = cur.setdefault(sym, {"shares": 0.0, "price": price, "value": 0.0,
-                                    "gain": 0.0, "cost": 0.0})
+                                    "gain": 0.0, "cost": 0.0,
+                                    "name": description or sym})
+        if description and data.get("name") == sym:
+            data["name"] = description
         data["shares"] += shares
         data["value"] += val
         data["gain"] += gain
@@ -427,6 +457,8 @@ def parse_account_extras(path):
     """Return cash, pending, options, and account-level equity coverage."""
     cash, opt_legs = [], []
     cash_by_account, equity_shares_by_account = {}, {}
+    broker_value_by_account, pending_by_account = {}, {}
+    pending_row_accounts, percent_rows = set(), []
     cash_total = pending = opt_net = opt_gross = opt_pnl = opt_entry_cash = 0.0
     source = os.path.basename(path)
     rows, as_of = _portfolio_snapshot_rows(path)
@@ -436,6 +468,19 @@ def parse_account_extras(path):
         pending_row = raw_sym.lower() == "pending activity"
         val = (_optional_position_number(row["current value"], "pending current value", source, row_number)
                if pending_row else strict_fnum(row["current value"], "position current value", source, row_number))
+        broker_value_by_account[acct] = broker_value_by_account.get(acct, 0.0) + val
+        percent_raw = str(row.get("percent of account") or "").strip()
+        if percent_raw not in ("", "--"):
+            percent = strict_fnum(
+                percent_raw.replace("%", ""),
+                "position percent of account",
+                source,
+                row_number,
+            )
+            percent_rows.append({
+                "account": acct, "symbol": raw_sym,
+                "currentValue": round(val, 2), "percent": percent,
+            })
         cash_core = raw_sym.endswith("**") or raw_sym.upper().rstrip("*") in MONEY_MARKET_SYMBOLS
         if cash_core:
             cash_total += val
@@ -458,6 +503,8 @@ def parse_account_extras(path):
                              "side": "short" if qty < 0 else "long", "type": row.get("type", "")})
         elif pending_row:
             pending += val
+            pending_by_account[acct] = pending_by_account.get(acct, 0.0) + val
+            pending_row_accounts.add(acct)
         else:
             raw_sym = canonical_equity_symbol(raw_sym, source, row_number)
             shares = strict_fnum(row["quantity"], "position quantity", source, row_number)
@@ -469,6 +516,14 @@ def parse_account_extras(path):
             "optMarkNet": round(opt_net, 2), "optMarkGross": round(opt_gross, 2),
             "optBrokerPnl": round(opt_pnl, 2), "optEntryCashNet": round(opt_entry_cash, 2),
             "cashByAccount": {acct: round(value, 2) for acct, value in cash_by_account.items()},
+            "pendingByAccount": {
+                acct: round(value, 2) for acct, value in pending_by_account.items()
+            },
+            "pendingRowAccounts": sorted(pending_row_accounts),
+            "brokerValueByAccount": {
+                acct: round(value, 2) for acct, value in broker_value_by_account.items()
+            },
+            "percentOfAccountRows": percent_rows,
             "equitySharesByAccount": equity_shares_by_account, "asOf": as_of}
 
 
@@ -480,6 +535,253 @@ def broker_snapshot_date(as_of):
         return datetime.datetime.strptime(match.group(1), "%b-%d-%Y").date().isoformat()
     except ValueError:
         return None
+
+
+def _percent_rounding_fit(rows, total):
+    """Measure whether displayed account percentages fit a proposed account value.
+
+    Fidelity displays ``Percent of account`` to two decimals.  A proposed
+    account value is therefore supported when the raw percentages for several
+    independent rows all land within the ±0.005 percentage-point rounding band.
+    """
+    if not isinstance(total, (int, float)) or not math.isfinite(total) or total <= 0:
+        return {
+            "eligibleRows": 0, "withinRoundingRows": 0,
+            "medianAbsErrorPctPoints": None, "maxAbsErrorPctPoints": None,
+        }
+    errors = []
+    for row in rows or []:
+        value, percent = fnum(row.get("currentValue")), fnum(row.get("percent"))
+        # Tiny displayed percentages carry little denominator information.
+        if not value or abs(percent) < 0.05:
+            continue
+        errors.append(abs(value / total * 100.0 - percent))
+    if not errors:
+        return {
+            "eligibleRows": 0, "withinRoundingRows": 0,
+            "medianAbsErrorPctPoints": None, "maxAbsErrorPctPoints": None,
+        }
+    ordered = sorted(errors)
+    middle = len(ordered) // 2
+    median = (ordered[middle] if len(ordered) % 2
+              else (ordered[middle - 1] + ordered[middle]) / 2.0)
+    return {
+        "eligibleRows": len(errors),
+        "withinRoundingRows": sum(error <= 0.0051 for error in errors),
+        "medianAbsErrorPctPoints": round(median, 6),
+        "maxAbsErrorPctPoints": round(max(errors), 6),
+    }
+
+
+def reconcile_unsettled_option_cash(account, opt_txns):
+    """Surface, and only when independently confirmed apply, unsettled option cash.
+
+    A Fidelity positions export can already show a newly opened option while
+    omitting the trade's net cash until settlement.  History settlement dates
+    identify genuine candidates.  The adjustment is applied only when:
+
+    * the trade has occurred by the snapshot and settles after it;
+    * that account has no broker ``Pending activity`` row; and
+    * the positions export's rounded ``Percent of account`` values strongly fit
+      broker arithmetic plus the candidate cash, and do not fit raw arithmetic.
+
+    Otherwise the candidate remains visible but is not added.  This keeps the
+    original broker-reconstructed fields exact and prevents double counting.
+    """
+    if not account:
+        return account
+    out = dict(account)
+    snapshot_date = broker_snapshot_date(out.get("asOf"))
+    pending_accounts = set(out.get("pendingRowAccounts") or [])
+    broker_by_account = dict(out.get("brokerValueByAccount") or {})
+    percent_by_account = {}
+    for row in out.get("percentOfAccountRows") or []:
+        percent_by_account.setdefault(str(row.get("account") or ""), []).append(row)
+
+    candidates = []
+    if snapshot_date:
+        for symbol, rows in (opt_txns or {}).items():
+            for row in rows:
+                trade_date = row.get("date")
+                settlement_date = row.get("settlementDate")
+                if (row.get("side") not in ("BUY", "SELL")
+                        or not trade_date or not settlement_date
+                        or trade_date > snapshot_date
+                        or settlement_date <= snapshot_date):
+                    continue
+                amount = round(fnum(row.get("amount")), 2)
+                if abs(amount) < 0.005:
+                    continue
+                candidates.append({
+                    "account": str(row.get("account") or ""),
+                    "symbol": symbol,
+                    "tradeDate": trade_date,
+                    "settlementDate": settlement_date,
+                    "side": row.get("side"),
+                    "amount": amount,
+                    # History has no execution timestamp.  A same-calendar-day
+                    # row may postdate the snapshot, so it is review-only.
+                    "snapshotTiming": (
+                        "confirmed-prior-day"
+                        if trade_date < snapshot_date else "ambiguous-same-day"
+                    ),
+                })
+    candidates.sort(key=lambda row: (
+        row["account"], row["tradeDate"], row["settlementDate"],
+        row["symbol"], row["side"], row["amount"],
+    ))
+
+    grouped = {}
+    for row in candidates:
+        grouped.setdefault(row["account"], []).append(row)
+    by_account, applied_total = [], 0.0
+    for acct in sorted(grouped):
+        rows = grouped[acct]
+        candidate_cash = round(sum(row["amount"] for row in rows), 2)
+        eligible_cash = round(sum(
+            row["amount"] for row in rows
+            if row["snapshotTiming"] == "confirmed-prior-day"
+        ), 2)
+        base = broker_by_account.get(acct)
+        base_fit = _percent_rounding_fit(percent_by_account.get(acct), base)
+        adjusted = (round(base + eligible_cash, 2)
+                    if isinstance(base, (int, float)) else None)
+        adjusted_fit = _percent_rounding_fit(percent_by_account.get(acct), adjusted)
+        eligible = adjusted_fit["eligibleRows"]
+        adjusted_within = adjusted_fit["withinRoundingRows"]
+        base_within = base_fit["withinRoundingRows"]
+        adjusted_median = adjusted_fit["medianAbsErrorPctPoints"]
+        base_median = base_fit["medianAbsErrorPctPoints"]
+        percent_confirmed = bool(
+            eligible >= 3
+            and adjusted_within >= math.ceil(eligible * 0.9)
+            and base_within < math.ceil(eligible * 0.75)
+            and adjusted_median is not None
+            and base_median is not None
+            and adjusted_median + 0.002 <= base_median
+        )
+        pending_present = acct in pending_accounts
+        applied = eligible_cash if percent_confirmed and not pending_present else 0.0
+        applied_total += applied
+        if pending_present:
+            decision = "broker-pending-authoritative"
+        elif percent_confirmed:
+            decision = "percent-rounding-confirmed"
+        else:
+            decision = "candidate-unconfirmed"
+        by_account.append({
+            "account": acct,
+            "brokerReconstructedValue": (
+                round(base, 2) if isinstance(base, (int, float)) else None
+            ),
+            "candidateCash": candidate_cash,
+            "eligiblePriorDayCash": eligible_cash,
+            "appliedCash": round(applied, 2),
+            "adjustedEstimatedValue": (
+                round(base + applied, 2) if isinstance(base, (int, float)) else None
+            ),
+            "pendingActivityPresent": pending_present,
+            "decision": decision,
+            "percentEvidence": {
+                "confirmed": percent_confirmed,
+                "brokerReconstructedFit": base_fit,
+                "adjustedFit": adjusted_fit,
+            },
+            "trades": rows,
+        })
+
+    candidate_total = round(sum(row["amount"] for row in candidates), 2)
+    applied_total = round(applied_total, 2)
+    if applied_total:
+        status = "estimated-adjustment-applied"
+        warning = (
+            f"Added an estimated {applied_total:+,.2f} of genuinely unsettled "
+            "option-trade cash; settlement dates and the broker's rounded "
+            "Percent-of-account fields independently support the adjustment."
+        )
+    elif candidates and any(row["pendingActivityPresent"] for row in by_account):
+        status = "broker-pending-used"
+        warning = (
+            "Unsettled option cash candidates were not added because the broker "
+            "already supplied a Pending activity row for the affected account."
+        )
+    elif candidates:
+        status = "candidate-unconfirmed"
+        warning = (
+            "Unsettled option cash candidates are shown for review but were not "
+            "added because the position percentages did not independently "
+            "confirm an omitted balance."
+        )
+    elif not snapshot_date:
+        status = "unavailable-snapshot-date"
+        warning = (
+            "No broker snapshot date was available, so unsettled activity cash "
+            "was not inferred."
+        )
+    else:
+        status, warning = "none", None
+    out["unsettledActivityCashCandidate"] = candidate_total
+    out["unsettledActivityCashApplied"] = applied_total
+    out["unsettledActivity"] = {
+        "status": status,
+        "snapshotDate": snapshot_date,
+        "candidateCash": candidate_total,
+        "appliedCash": applied_total,
+        "candidateTradeCount": len(candidates),
+        "pendingActivityPresent": bool(pending_accounts),
+        "byAccount": by_account,
+        "warning": warning,
+        "provenance": (
+            "Account History trade/settlement dates; Portfolio Positions "
+            "Percent-of-account rounding; broker Pending activity is authoritative"
+        ),
+    }
+    return out
+
+
+def broker_snapshot_is_premarket(as_of):
+    """Return whether a timestamped broker export predates the 09:30 ET open.
+
+    Fidelity names overnight downloads with the new Eastern calendar date even
+    though the latest completed market session is still the prior close.  A
+    date-only export is deliberately not treated as premarket because there is
+    no timestamp evidence for the exception.
+    """
+    match = re.search(
+        r"\b(\d{1,2}):(\d{2})\s*([ap])\.?m\.?",
+        str(as_of or ""),
+        re.I,
+    )
+    if not match:
+        return False
+    hour, minute = int(match.group(1)), int(match.group(2))
+    marker = match.group(3).lower()
+    if hour == 12:
+        hour = 0
+    if marker == "p":
+        hour += 12
+    return (hour, minute) < (9, 30)
+
+
+def snapshot_can_use_prior_close(target_asof, txn_dmax, raw_snapshot_asof):
+    """Allow a recent prior close for a timestamped overnight position export.
+
+    This is intentionally narrow: the broker timestamp must be premarket, no
+    transaction may postdate the requested close, and the requested date must
+    be within four calendar days of the nominal snapshot date (covering normal
+    weekends and long weekends without enabling arbitrary historical holdings
+    reconstruction).
+    """
+    snapshot_asof = broker_snapshot_date(raw_snapshot_asof)
+    if not snapshot_asof or not broker_snapshot_is_premarket(raw_snapshot_asof):
+        return False
+    try:
+        target = datetime.date.fromisoformat(target_asof)
+        snapshot = datetime.date.fromisoformat(snapshot_asof)
+    except (TypeError, ValueError):
+        return False
+    gap = (snapshot - target).days
+    return 1 <= gap <= 4 and (not txn_dmax or txn_dmax <= target_asof)
 
 MONTHS = {"JAN": 1, "FEB": 2, "MAR": 3, "APR": 4, "MAY": 5, "JUN": 6,
           "JUL": 7, "AUG": 8, "SEP": 9, "OCT": 10, "NOV": 11, "DEC": 12}
@@ -598,7 +900,9 @@ def build_unpaired_option_risk(account, spreads):
     """Classify residual option legs after vertical pairing.
 
     Coverage uses same-account shares/cash from the broker snapshot.  Known
-    cash is deliberately conservative because margin buying power is absent.
+    cash is deliberately conservative because margin buying power and
+    broker-reserved collateral are absent; this is coverage capacity, not
+    proof that a put is operationally cash-secured at the broker.
     """
     from collections import Counter
     paired = Counter()
@@ -648,8 +952,8 @@ def build_unpaired_option_risk(account, spreads):
                          "riskClass": "CASH_SECURED_PUT" if margin <= 0 else "MARGIN_SHORT_PUT",
                          "assignmentValue": _rn(obligation), "maxLoss": _rn(obligation - credit),
                          "knownCash": _rn(available),
-                         "riskNote": ("covered by known same-account cash" if margin <= 0
-                                      else "not cash-secured by known same-account cash; margin/buying power unavailable")})
+                         "riskNote": ("within known same-account cash coverage capacity; reserved collateral/buying power unavailable" if margin <= 0
+                                      else "exceeds known same-account cash coverage; reserved collateral/buying power unavailable")})
         else:
             available = max(0.0, fnum((shares.get(acct) or {}).get(und)))
             covered = min(residual, math.floor(available / 100))
@@ -679,7 +983,8 @@ CURATED_THEME = {
     "ARM": "半导体", "ASX": "半导体", "INTC": "半导体", "AVGO": "半导体", "KLAC": "半导体",
     "ASML": "半导体", "LRCX": "半导体", "TER": "半导体", "AMAT": "半导体", "ONTO": "半导体",
     "ENTG": "半导体", "COHR": "半导体", "CAMT": "半导体", "FORM": "半导体",
-    "DRAM": "半导体",  # Roundhill Memory ETF — assetClass=主题ETF, theme via documented name aggregation
+    "DRAM": "半导体",
+    "HBMX": "半导体", "RAM": "半导体", "SOXQ": "半导体",
 }
 
 def asset_class(sym, name):
@@ -687,13 +992,15 @@ def asset_class(sym, name):
     u = (name or "").upper()
     if sym.endswith("**"):
         return "现金"
-    if sym in ("TQQQ", "SQQQ", "SPXL", "UPRO") or "ULTRAPRO" in u or "3X" in u:
+    if sym == "02315N857" or "VANGUARD TARGET 2065" in u or "VANGUARD TARGET RETIREMENT 2065" in u:
+        return "目标日期基金"
+    if sym in ("TQQQ", "SQQQ", "SPXL", "UPRO", "RAM") or "ULTRAPRO" in u or "3X" in u or ("2X" in u and ("ETF" in u or "DAILY" in u)):
         return "杠杆"
     if sym in ("VOO", "SPY", "SPMO", "QQQ", "IVV", "VTI") or "S&P 500" in u or "QQQ TR" in u:
         return "宽基指数ETF"
     if sym == "GLD" or "GOLD" in u:
         return "商品"
-    if sym == "DRAM" or " ETF" in (" " + u) or sym.endswith("ETF"):
+    if sym in ("DRAM", "HBMX", "SOXQ") or " ETF" in (" " + u) or sym.endswith("ETF"):
         return "主题ETF"
     return "个股"
 
@@ -755,17 +1062,17 @@ def merge_histories(parsed):
                 action_type = t.get("actionType") or ("TRADE" if t["side"] in ("BUY", "SELL") else "OTHER")
                 k = (t.get("account", ""), t["date"], t["side"], sym,
                      round(t["qty"], 3), round(t["price"], 2), action_type,
-                     t.get("settlementType"))
+                     t.get("settlementType"), t.get("positionEffect"))
                 fsc[k] += 1
-                fsa[k].append(round(t["amount"], 2))
+                fsa[k].append((round(t["amount"], 2), t.get("settlementDate")))
         for sym, L in h["opt_txns"].items():
             for t in L:
                 action_type = t.get("actionType") or ("TRADE" if t["side"] in ("BUY", "SELL") else "OTHER")
                 k = (t.get("account", ""), t["date"], t["side"], sym,
                      round(t["qty"], 3), round(t["price"], 2), action_type,
-                     t.get("settlementType"))
+                     t.get("settlementType"), t.get("positionEffect"))
                 foc[k] += 1
-                foa[k].append(round(t["amount"], 2))
+                foa[k].append((round(t["amount"], 2), t.get("settlementDate")))
         for k, n in fsc.items():
             sc[k] = n
             sa[k] = fsa[k]
@@ -774,15 +1081,24 @@ def merge_histories(parsed):
             oa[k] = foa[k]
     txns, opt = defaultdict(list), defaultdict(list)
     for store, src, amts in ((txns, sc, sa), (opt, oc, oa)):
-        for (acct, d, side, sym, qty, price, action_type, settlement_type), n in src.items():
-            vals = amts.get((acct, d, side, sym, qty, price, action_type, settlement_type), [0.0])
+        for (acct, d, side, sym, qty, price, action_type, settlement_type,
+             position_effect), n in src.items():
+            vals = amts.get(
+                (acct, d, side, sym, qty, price, action_type, settlement_type,
+                 position_effect),
+                [(0.0, None)],
+            )
             for i in range(n):
-                amt = vals[i] if i < len(vals) else vals[-1]
+                amt, settlement_date = vals[i] if i < len(vals) else vals[-1]
                 row = {"date": d, "side": side, "qty": qty,
                        "price": price, "amount": amt, "account": acct,
                        "actionType": action_type}
                 if settlement_type:
                     row["settlementType"] = settlement_type
+                if position_effect:
+                    row["positionEffect"] = position_effect
+                if settlement_date:
+                    row["settlementDate"] = settlement_date
                 store[sym].append(row)
     for L in txns.values():
         L.sort(key=lambda t: t["date"])
@@ -963,7 +1279,11 @@ def union_cash(parsed, lo, hi, include_corporate_actions=False):
 # ---------------------------------------------------------------- prices
 # Module-level fetch status so the dashboard can warn the trader when prices are stale (correctness > silence)
 FETCH_STATUS = {"ok": True, "stale": False, "reason": None, "cacheAgeDays": 0}
-MARK_STATUS = {"freshSymbols": [], "staleSymbols": {}, "missingSymbols": [], "oldestAsOf": None}
+BROKER_PRICED_FUND_SYMBOLS = {"02315N857"}
+MARK_STATUS = {
+    "freshSymbols": [], "brokerPriceSymbols": [], "staleSymbols": {},
+    "missingSymbols": [], "oldestAsOf": None,
+}
 
 
 def _cache_age_days():
@@ -1217,7 +1537,7 @@ def latest_price_date(prices, tickers, through):
     ds = sorted({d for sym in tickers for d in (prices.get(sym) or {}) if d <= through})
     return ds[-1] if ds else None
 
-def mark_to_market(cur, prices, asof):
+def mark_to_market(cur, prices, asof, *, broker_price_asof=None):
     """Revalue held equities from latest downloaded prices.
 
     Fidelity's Portfolio CSV remains the source of truth for shares and cost
@@ -1227,12 +1547,22 @@ def mark_to_market(cur, prices, asof):
     """
     global MARK_STATUS
     refreshed = {}
-    fresh, stale, missing = [], {}, []
+    fresh, broker_priced, stale, missing = [], [], {}, []
     for sym, d in cur.items():
         series = prices.get(sym) or {}
         dates = sorted(day for day in series if day <= asof)
         used_date = dates[-1] if dates else None
         px = series.get(used_date) if used_date else None
+        if (not px or not d.get("shares")) and (
+                sym in BROKER_PRICED_FUND_SYMBOLS
+                and broker_price_asof == asof
+                and d.get("price")
+                and d.get("shares")):
+            # This is a non-public plan wrapper whose broker NAV is exact for
+            # the requested snapshot date.  Preserve that NAV with explicit
+            # provenance; never guess a Yahoo ticker from the target year.
+            broker_priced.append(sym)
+            continue
         if not px or not d.get("shares"):
             missing.append(sym)
             continue
@@ -1250,8 +1580,9 @@ def mark_to_market(cur, prices, asof):
             fresh.append(sym)
         else:
             stale[sym] = used_date
-    used_dates = [asof] * len(fresh) + [d for d in stale.values() if d]
-    MARK_STATUS = {"freshSymbols": sorted(fresh), "staleSymbols": stale,
+    used_dates = [asof] * (len(fresh) + len(broker_priced)) + [d for d in stale.values() if d]
+    MARK_STATUS = {"freshSymbols": sorted(fresh),
+                   "brokerPriceSymbols": sorted(broker_priced), "staleSymbols": stale,
                    "missingSymbols": sorted(missing),
                    "oldestAsOf": min(used_dates) if used_dates else None}
     return refreshed
@@ -1510,10 +1841,282 @@ def _option_trade_summary(opt_txns, underlyings):
                     "trades": len(tl),
                     "txns": [{"date": t["date"], "side": t["side"], "qty": t["qty"],
                               "price": t["price"], "amount": _rn(t["amount"]),
+                              "positionEffect": t.get("positionEffect"),
                               "actionType": t.get("actionType") or (
                                   "TRADE" if t.get("side") in ("BUY", "SELL") else "OTHER")}
                              for t in tl]})
     return out
+
+
+def _history_option_contract(symbol):
+    """Parse the compact Fidelity/OCC option symbol used in activity exports."""
+    canonical = canonical_option_symbol(symbol)
+    if not canonical:
+        return None
+    match = re.fullmatch(
+        r"-?([A-Z][A-Z0-9.]{0,9}?)(\d{6})([CP])([0-9]+(?:\.[0-9]+)?)",
+        canonical,
+        re.I,
+    )
+    if not match:
+        return None
+    date_code = match.group(2)
+    try:
+        expiry = datetime.date(
+            2000 + int(date_code[:2]), int(date_code[2:4]), int(date_code[4:6])
+        ).isoformat()
+    except ValueError:
+        return None
+    return {
+        "root": match.group(1).upper(),
+        "expiry": expiry,
+        "right": match.group(3).upper(),
+        "strike": float(match.group(4)),
+        "sym": canonical,
+    }
+
+
+def build_ndx_credit_spread_performance(opt_txns, asof):
+    """Reconstruct completed NDX/NDXP vertical credit-spread outcomes.
+
+    The ledger deliberately fails closed.  It requires Fidelity's explicit
+    OPEN/CLOSE provenance, same-account/same-day legs, equal quantities and an
+    unambiguous call- or put-credit orientation.  Realized P&L is the sum of
+    broker ``Amount ($)`` cash rows, which preserves reported fees.  Open
+    spreads are counted but never enter the win rate or realized bar chart.
+    """
+    lifecycles, reviews, source_dates = [], [], []
+    eps = 1e-6
+
+    for sym, all_rows in sorted((opt_txns or {}).items()):
+        meta = _history_option_contract(sym)
+        if not meta or meta["root"] not in {"NDX", "NDXP"}:
+            continue
+        rows = [row for row in (all_rows or []) if not asof or row.get("date", "") <= asof]
+        source_dates.extend(row.get("date") for row in rows if row.get("date"))
+        by_account = {}
+        for row in rows:
+            by_account.setdefault(str(row.get("account") or ""), []).append(row)
+
+        for account, account_rows in sorted(by_account.items()):
+            ordered = sorted(account_rows, key=lambda row: (
+                row.get("date", ""),
+                row.get("positionEffect") == "TERMINAL",
+            ))
+            trade_rows = [row for row in ordered if row.get("side") in {"BUY", "SELL"}]
+            opening = [row for row in trade_rows if row.get("positionEffect") == "OPEN"]
+            closing = [row for row in trade_rows if row.get("positionEffect") == "CLOSE"]
+            unknown_effect = [
+                row for row in trade_rows if row.get("positionEffect") not in {"OPEN", "CLOSE"}
+            ]
+            terminal = [
+                row for row in ordered
+                if row.get("actionType") in OPTION_TERMINAL_ACTION_TYPES
+            ]
+            review_id = f"{meta['sym']} · {account or 'account unknown'}"
+            if not account:
+                reviews.append(f"{review_id}: missing account; legs were not cross-paired")
+                continue
+            if unknown_effect or not opening:
+                reviews.append(f"{review_id}: opening/closing provenance is incomplete")
+                continue
+            open_dates = sorted({row.get("date") for row in opening if row.get("date")})
+            open_sides = {row.get("side") for row in opening}
+            if len(open_dates) != 1 or len(open_sides) != 1:
+                reviews.append(f"{review_id}: reused or multi-date opening is ambiguous")
+                continue
+            open_date = open_dates[0]
+            initial_side = next(iter(open_sides))
+            opposite_side = "SELL" if initial_side == "BUY" else "BUY"
+            if any(row.get("side") != opposite_side for row in closing):
+                reviews.append(f"{review_id}: closing side does not offset the opening side")
+                continue
+            if closing and any(row.get("date") == open_date for row in closing):
+                reviews.append(f"{review_id}: same-day open/close lacks an execution timestamp")
+                continue
+            if any(row.get("actionType") in {"ASSIGNED", "EXERCISED"} for row in terminal):
+                reviews.append(
+                    f"{review_id}: terminal settlement cash is not proven by the option rows"
+                )
+                continue
+            opened_contracts = sum(abs(fnum(row.get("qty"))) for row in opening)
+            if opened_contracts <= eps:
+                reviews.append(f"{review_id}: opening quantity is zero")
+                continue
+            net_qty = _option_lifecycle_net_qty(ordered)
+            expected_sign = 1 if initial_side == "BUY" else -1
+            if abs(net_qty) > eps and net_qty * expected_sign <= 0:
+                reviews.append(f"{review_id}: lifecycle crosses through flat into a new position")
+                continue
+            complete = abs(net_qty) <= eps
+            if complete and not (closing or terminal):
+                reviews.append(f"{review_id}: flat quantity has no closing or terminal evidence")
+                continue
+            if complete:
+                if terminal:
+                    outcome_date = meta["expiry"]
+                    close_method = "EXPIRED" if all(
+                        row.get("actionType") == "EXPIRED" for row in terminal
+                    ) else "TERMINAL"
+                else:
+                    outcome_date = max(row.get("date") for row in closing)
+                    close_method = "CLOSED"
+                contracts = opened_contracts
+            else:
+                outcome_date = None
+                close_method = "OPEN"
+                contracts = abs(net_qty)
+            lifecycles.append({
+                **meta,
+                "account": account,
+                "openDate": open_date,
+                "outcomeDate": outcome_date,
+                "initialSide": initial_side,
+                "contracts": _rn(contracts, 3),
+                "entryCash": _rn(sum(fnum(row.get("amount")) for row in opening)),
+                "exitCash": _rn(sum(fnum(row.get("amount")) for row in closing + terminal)),
+                "netCash": _rn(sum(fnum(row.get("amount")) for row in ordered)),
+                "complete": complete,
+                "closeMethod": close_method,
+            })
+
+    groups = {}
+    for lifecycle in lifecycles:
+        key = (
+            lifecycle["account"], lifecycle["root"], lifecycle["expiry"],
+            lifecycle["right"], lifecycle["openDate"], lifecycle["complete"],
+        )
+        groups.setdefault(key, []).append(lifecycle)
+
+    realized_rows, open_rows = [], []
+    for key, legs in sorted(groups.items()):
+        account, root, expiry, right, open_date, complete = key
+        longs = [leg for leg in legs if leg["initialSide"] == "BUY"]
+        shorts = [leg for leg in legs if leg["initialSide"] == "SELL"]
+        if not longs or not shorts:
+            # A standalone index option is outside this credit-spread view.
+            continue
+        if len(longs) != 1 or len(shorts) != 1:
+            reviews.append(
+                f"{root} {expiry} {right} {open_date}: multiple possible vertical pairings"
+            )
+            continue
+        long_leg, short_leg = longs[0], shorts[0]
+        is_credit_orientation = (
+            right == "C" and short_leg["strike"] < long_leg["strike"]
+        ) or (
+            right == "P" and short_leg["strike"] > long_leg["strike"]
+        )
+        if not is_credit_orientation:
+            # Debit verticals are intentionally outside the requested scope.
+            continue
+        if abs(fnum(long_leg["contracts"]) - fnum(short_leg["contracts"])) > eps:
+            reviews.append(
+                f"{root} {expiry} {right} {open_date}: unequal leg quantities"
+            )
+            continue
+        entry_credit = fnum(long_leg["entryCash"]) + fnum(short_leg["entryCash"])
+        if entry_credit <= 0:
+            reviews.append(
+                f"{root} {expiry} {right} {open_date}: broker cash does not prove a credit entry"
+            )
+            continue
+        row = {
+            "id": (
+                f"{open_date}:{expiry}:{right}:"
+                f"{short_leg['strike']:g}:{long_leg['strike']:g}"
+            ),
+            "instrument": "NDX",
+            "contractRoot": root,
+            "account": account,
+            "openDate": open_date,
+            "expiry": expiry,
+            "outcomeDate": max(
+                value for value in (long_leg.get("outcomeDate"), short_leg.get("outcomeDate"))
+                if value is not None
+            ) if complete else None,
+            "type": "CCS" if right == "C" else "PCS",
+            "right": right,
+            "shortStrike": _rn(short_leg["strike"]),
+            "longStrike": _rn(long_leg["strike"]),
+            "contracts": _rn(long_leg["contracts"], 3),
+            "entryCredit": _rn(entry_credit),
+            "closeCash": _rn(fnum(long_leg["exitCash"]) + fnum(short_leg["exitCash"])),
+            "pnl": (_rn(fnum(long_leg["netCash"]) + fnum(short_leg["netCash"]))
+                    if complete else None),
+            "pnlKind": "REALIZED" if complete else "UNREALIZED",
+            "status": "OPEN",
+            "closeMethod": (
+                "CLOSED" if "CLOSED" in {long_leg["closeMethod"], short_leg["closeMethod"]}
+                else "EXPIRED" if complete else "OPEN"
+            ),
+            "longSym": long_leg["sym"],
+            "shortSym": short_leg["sym"],
+        }
+        if complete:
+            row["status"] = (
+                "PROFIT" if row["pnl"] > 0.005
+                else "LOSS" if row["pnl"] < -0.005
+                else "FLAT"
+            )
+            realized_rows.append(row)
+        else:
+            open_rows.append(row)
+
+    # Same-day/same-expiry call and put credit wings can be one iron condor.
+    # The export has no order/group id, so keep the user-requested two bars and
+    # label only the possibility rather than asserting one combined order.
+    combined_keys = {}
+    for row in realized_rows:
+        combined_keys.setdefault(
+            (row["account"], row["openDate"], row["expiry"]), set()
+        ).add(row["right"])
+    for row in realized_rows:
+        row["possibleSharedMultiLegOrder"] = combined_keys.get(
+            (row["account"], row["openDate"], row["expiry"]), set()
+        ) == {"C", "P"}
+
+    realized_rows.sort(key=lambda row: (
+        row.get("outcomeDate") or row["expiry"], row["openDate"], row["type"]
+    ))
+    open_rows.sort(key=lambda row: (row["expiry"], row["openDate"], row["type"]))
+    pnls = [fnum(row["pnl"]) for row in realized_rows]
+    ordered_pnls = sorted(pnls)
+    if ordered_pnls:
+        mid = len(ordered_pnls) // 2
+        median_pnl = (ordered_pnls[mid] if len(ordered_pnls) % 2
+                      else (ordered_pnls[mid - 1] + ordered_pnls[mid]) / 2)
+    else:
+        median_pnl = None
+    wins = sum(value > 0.005 for value in pnls)
+    losses = sum(value < -0.005 for value in pnls)
+    flats = len(pnls) - wins - losses
+    realized_total = sum(pnls)
+    status = "PASS" if realized_rows and not reviews else ("REVIEW" if reviews else "NO_DATA")
+    return {
+        "asOf": asof,
+        "sourceWindow": [min(source_dates), max(source_dates)] if source_dates else [None, None],
+        "rows": realized_rows,
+        "open": open_rows,
+        "summary": {
+            "closedCount": len(realized_rows),
+            "wins": wins,
+            "losses": losses,
+            "flats": flats,
+            "winRatePct": _rn(wins / len(pnls) * 100 if pnls else None, 1),
+            "realizedTotal": _rn(realized_total),
+            "averagePnl": _rn(realized_total / len(pnls) if pnls else None),
+            "medianPnl": _rn(median_pnl),
+            "callCount": sum(row["type"] == "CCS" for row in realized_rows),
+            "callPnl": _rn(sum(fnum(row["pnl"]) for row in realized_rows if row["type"] == "CCS")),
+            "putCount": sum(row["type"] == "PCS" for row in realized_rows),
+            "putPnl": _rn(sum(fnum(row["pnl"]) for row in realized_rows if row["type"] == "PCS")),
+            "openCount": len(open_rows),
+            "dataReviewCount": len(reviews),
+        },
+        "dataQuality": {"status": status, "reviews": reviews},
+        "method": "same-account broker Amount ($), explicit OPEN/CLOSE/terminal provenance",
+    }
 
 def build_qqq_tqqq_strategy(prices, ohlc, cur, account, dmax, opt_txns=None):
     """QQQ/TQQQ decision map from rule-based state heuristics.
@@ -2624,7 +3227,7 @@ def classify(stocks, sectors):
         s["assetClass"] = asset_class(sym, s.get("name"))
         if sym in CURATED_THEME:
             s["theme"], s["themeSrc"] = CURATED_THEME[sym], "人工标注"
-        elif s["assetClass"] in ("宽基指数ETF", "杠杆", "商品", "主题ETF"):
+        elif s["assetClass"] in ("宽基指数ETF", "杠杆", "商品", "主题ETF", "目标日期基金"):
             s["theme"], s["themeSrc"] = s["assetClass"], "资产类别"
         elif sym in sectors and sector_to_theme(sectors[sym]) != "未分类":
             s["theme"], s["themeSrc"] = sector_to_theme(sectors[sym]), "Yahoo行业"
@@ -2798,7 +3401,7 @@ def build_payload(txns, opt_txns, names, cur, prices, deposits, totals, dmin, dm
             if held:
                 day_dollar = round((lp - pp) * final, 2)
         stocks.append({
-            "sym": sym, "name": names.get(sym, sym), "held": held,
+            "sym": sym, "name": names.get(sym) or c.get("name") or sym, "held": held,
             "shares": round(final, 3), "avg": round(c.get("avg", 0), 2),
             "curPrice": round(c.get("price", 0) or (price_on(prices, sym, dmax) or 0), 2),
             "value": round(c.get("value", 0), 2), "unreal": round(c.get("gain", 0), 2),
@@ -2840,12 +3443,19 @@ def build_payload(txns, opt_txns, names, cur, prices, deposits, totals, dmin, dm
                      "netQty": _rn(_option_lifecycle_net_qty(tl), 3),
                      "txns": [{"date": t["date"], "side": t["side"], "qty": t["qty"],
                                "price": t["price"], "amount": round(t["amount"], 2),
+                               **({"settlementDate": t["settlementDate"]}
+                                  if t.get("settlementDate") else {}),
+                               **({"positionEffect": t["positionEffect"]}
+                                  if t.get("positionEffect") else {}),
                                "actionType": t.get("actionType") or (
                                    "TRADE" if t.get("side") in ("BUY", "SELL") else "OTHER")}
                               for t in tl]})
+    ndx_credit_spreads = build_ndx_credit_spread_performance(opt_txns, dmax)
 
     # ---- daily portfolio net-worth + time-weighted return vs benchmarks ----
     stock_syms = sorted(set(txns) | set(cur))
+    performance_excluded = sorted(
+        sym for sym in stock_syms if sym in BROKER_PRICED_FUND_SYMBOLS)
 
     def shares_after(sym, d):
         """Shares held at END of day d (anchored to current holdings)."""
@@ -2863,6 +3473,8 @@ def build_payload(txns, opt_txns, names, cur, prices, deposits, totals, dmin, dm
         tot = 0.0
         missing = []
         for sym in stock_syms:
+            if sym in BROKER_PRICED_FUND_SYMBOLS:
+                continue
             shares = shares_after(sym, sd)
             if abs(shares) <= 1e-9:
                 continue
@@ -2876,6 +3488,8 @@ def build_payload(txns, opt_txns, names, cur, prices, deposits, totals, dmin, dm
     def portfolio_momentum(d):
         num = den = 0.0
         for sym in stock_syms:
+            if sym in BROKER_PRICED_FUND_SYMBOLS:
+                continue
             sh = shares_after(sym, d)
             if sh <= 0:
                 continue
@@ -2944,16 +3558,28 @@ def build_payload(txns, opt_txns, names, cur, prices, deposits, totals, dmin, dm
         segments.append(segment)
     series = segments[-1] if segments else []
     missing_symbols = sorted({s for row in coverage_failures for s in row["symbols"]})
+    has_return_interval = len(series) >= 2
+    quality_status = "unavailable"
+    if has_return_interval:
+        quality_status = ("complete" if len(series) == len(axis) and not coverage_failures
+                          and not performance_excluded else "partial")
     twr_quality = {
-        "status": ("complete" if len(series) == len(axis) and not coverage_failures else
-                   ("partial" if series else "unavailable")),
-        "method": "latest contiguous complete-price segment; no future backfill",
+        "status": quality_status,
+        "method": ("latest contiguous complete-price segment; no future backfill; "
+                   "same-day broker-only fund wrappers excluded from return/risk history"),
         "axisSessions": len(axis), "completeValuationSessions": complete_valuation_dates,
         "usableSessions": len(series), "excludedSessions": max(0, len(axis) - len(series)),
         "coveragePct": (round(complete_valuation_dates / len(axis) * 100, 1) if axis else 0.0),
         "seriesStart": series[0]["date"] if series else None,
         "seriesEnd": series[-1]["date"] if series else None,
         "missingSymbols": missing_symbols,
+        "excludedBrokerPriceSymbols": performance_excluded,
+        "currentValueCoveragePct": round(
+            100 * sum((cur.get(sym) or {}).get("value", 0) for sym in stock_syms
+                      if sym not in BROKER_PRICED_FUND_SYMBOLS)
+            / max(1e-9, sum((cur.get(sym) or {}).get("value", 0) for sym in stock_syms)),
+            2,
+        ),
         "failures": coverage_failures[:20],
     }
 
@@ -2977,8 +3603,9 @@ def build_payload(txns, opt_txns, names, cur, prices, deposits, totals, dmin, dm
                    1 for x in option_settlements if x.get("pairedNetZero")),
                "dateRange": [dmin, dmax], "numStocks": len(stocks),
                "numHeld": sum(1 for s in stocks if s["held"]),
-               "curReturn": last.get("ret", 0), "spReturn": last.get("sp500"),
-               "nasdaqReturn": last.get("nasdaq"), "netWorthNow": last.get("value", 0),
+               "curReturn": last.get("ret") if has_return_interval else None,
+               "spReturn": last.get("sp500") if has_return_interval else None,
+               "nasdaqReturn": last.get("nasdaq") if has_return_interval else None, "netWorthNow": last.get("value", 0),
                "netWorthStart": series[0]["value"] if series else 0,
                "seriesValueBasis": ("share-weighted split/distribution-adjusted-close path; "
                                     "historical dollar points are a total-return scale, not broker NAV"),
@@ -2987,6 +3614,7 @@ def build_payload(txns, opt_txns, names, cur, prices, deposits, totals, dmin, dm
                                         if price_mode == "mark-to-market" else 0),
                "valuedPriceCount": len(refreshed_prices or {}),
                "freshPriceSymbols": MARK_STATUS.get("freshSymbols", []) if price_mode == "mark-to-market" else [],
+               "brokerPriceSymbols": MARK_STATUS.get("brokerPriceSymbols", []) if price_mode == "mark-to-market" else [],
                "stalePriceSymbols": MARK_STATUS.get("staleSymbols", {}) if price_mode == "mark-to-market" else {},
                "missingPriceSymbols": MARK_STATUS.get("missingSymbols", []) if price_mode == "mark-to-market" else [],
                "oldestHeldPriceAsOf": MARK_STATUS.get("oldestAsOf") if price_mode == "mark-to-market" else None,
@@ -3012,13 +3640,37 @@ def build_payload(txns, opt_txns, names, cur, prices, deposits, totals, dmin, dm
     acct_block = None
     if account:
         eq = round(held_val, 2)
-        whole = round(eq + account["cashTotal"] + account["optMarkNet"] + account["pending"], 2)
-        acct_block = {**account, "equity": eq, "netWorthWhole": whole,
+        broker_whole = round(
+            eq + account["cashTotal"] + account["optMarkNet"] + account["pending"], 2
+        )
+        unsettled_applied = round(
+            fnum(account.get("unsettledActivityCashApplied")), 2
+        )
+        adjusted_whole = round(broker_whole + unsettled_applied, 2)
+        acct_block = {
+            **account,
+            "equity": eq,
+            # Backward-compatible exact CSV arithmetic.  Never overwrite this
+            # with a history-derived estimate: sync.py reconciles it to cents.
+            "netWorthWhole": broker_whole,
+            "brokerReconstructedNetWorth": broker_whole,
+            "adjustedNetWorthWhole": adjusted_whole,
                       "optPctEquity": (round(account["optMarkGross"] / held_val * 100, 2) if held_val else None),
-                      "asOf": account.get("asOf") or "券商最新快照"}
+            "asOf": account.get("asOf") or "券商最新快照",
+        }
         acct_block["optionSpreads"] = build_option_spreads(acct_block.get("optLegs", []), dmax)
         acct_block["optionRisk"] = build_unpaired_option_risk(acct_block, acct_block["optionSpreads"])
-        summary["accountNetWorth"] = whole
+        summary["accountNetWorth"] = broker_whole
+        summary["brokerReconstructedAccountNetWorth"] = broker_whole
+        summary["adjustedAccountNetWorth"] = adjusted_whole
+        summary["unsettledActivityCashCandidate"] = round(
+            fnum(account.get("unsettledActivityCashCandidate")), 2
+        )
+        summary["unsettledActivityCashApplied"] = unsettled_applied
+        summary["wholeAccountValueLabel"] = (
+            "adjusted estimated whole-account value"
+            if unsettled_applied else "broker-reconstructed whole-account value"
+        )
         summary["cashTotal"] = account["cashTotal"]
         summary["pendingTotal"] = account["pending"]
         summary["optMarkNet"] = account["optMarkNet"]      # MTM net — distinct from summary.optNet (history cash-flow)
@@ -3028,7 +3680,19 @@ def build_payload(txns, opt_txns, names, cur, prices, deposits, totals, dmin, dm
         summary["optEntryCashNet"] = account.get("optEntryCashNet")
         summary["optPctEquity"] = acct_block["optPctEquity"]
         summary["marginDebitKnown"] = False
-        assert abs(whole - (eq + summary["cashTotal"] + summary["optMarkNet"] + summary["pendingTotal"])) < 0.005
+        assert abs(
+            broker_whole
+            - (
+                eq
+                + summary["cashTotal"]
+                + summary["optMarkNet"]
+                + summary["pendingTotal"]
+            )
+        ) < 0.005
+        assert abs(
+            adjusted_whole
+            - (broker_whole + summary["unsettledActivityCashApplied"])
+        ) < 0.005
 
     # ---- money-weighted return (equity-book XIRR) + plain-dollar bridge ----
     # Cash & margin balances over time are unavailable, so this is deliberately
@@ -3139,7 +3803,7 @@ def build_payload(txns, opt_txns, names, cur, prices, deposits, totals, dmin, dm
         sign_changes = sum(1 for a, b in zip(signs, signs[1:]) if a != b)
         rate = None if opening_inventory_issues else xirr(flows)
         span_days = (term_date - start_date).days
-        aligned_with_twr = term_date == series_end
+        aligned_with_twr = has_return_interval and term_date == series_end
         candidate_period = None
         candidate_annual = None
         if rate is not None:
@@ -3213,12 +3877,14 @@ def build_payload(txns, opt_txns, names, cur, prices, deposits, totals, dmin, dm
                   ]}
 
     behavior = analyze_behavior(stocks, summary, prices, dmin, dmax)
+    behavior["decisionReplay"] = build_decision_replay(stocks, prices, summary.get("priceAsOf") or dmax)
     risk = compute_risk(series, stocks)
     classify(stocks, sectors or {})
     alloc = build_alloc(stocks, summary, risk, acct_block, sectors or {})
     qqq_tqqq = build_qqq_tqqq_strategy(prices, ohlc or {}, cur, acct_block, dmax, opt_txns)
     counterfactual = build_counterfactual_replays(txns, cur, prices, dmin, dmax, held_val)
-    return {"summary": summary, "stocks": stocks, "options": opts, "series": series,
+    return {"summary": summary, "stocks": stocks, "options": opts,
+            "ndxCreditSpreads": ndx_credit_spreads, "series": series,
             "portfolioFib": portfolio_fib, "behavior": behavior, "risk": risk,
             "bridge": bridge, "account": acct_block, "alloc": alloc, "qqqTqqq": qqq_tqqq,
             "counterfactual": counterfactual, "optionSettlements": option_settlements}
@@ -3250,6 +3916,14 @@ def load_aics_payload(out_dir, reference_date=None, health=None):
     return _load_optional_artifact(out_dir, "aics", reference_date, health)
 
 
+def load_company_deep_dives(out_dir, reference_date=None, health=None):
+    return _load_optional_artifact(out_dir, "companyDeepDives", reference_date, health)
+
+
+def load_portfolio_valuation(out_dir, reference_date=None, health=None):
+    return _load_optional_artifact(out_dir, "portfolioValuation", reference_date, health)
+
+
 def load_market_mass_dashboard(out_dir, reference_date=None, health=None):
     return _load_optional_artifact(out_dir, "marketMass", reference_date, health)
 
@@ -3268,6 +3942,10 @@ def load_close_vs_intraday(out_dir, reference_date=None, health=None):
 
 def load_memory_flow(out_dir, reference_date=None, health=None):
     return _load_optional_artifact(out_dir, "memoryFlow", reference_date, health)
+
+
+def load_memory_leverage(out_dir, reference_date=None, health=None):
+    return _load_optional_artifact(out_dir, "memoryLeverage", reference_date, health)
 
 
 def render_html(payload):
@@ -3296,17 +3974,6 @@ HTML_TEMPLATE = r'''<!DOCTYPE html>
 <!-- self-contained on purpose: no external fonts/requests at view time.
      The font stacks below fall straight to system faces (SF/Segoe + PingFang SC). -->
 <style>
-/* faint engraved-paper grain + one off-axis graphite bloom; both fixed, non-animated.
-   grain rides ABOVE the opaque panels (z:30 — below the z:40 tooltip, above the z:20 header)
-   so the fractalNoise actually textures cards/charts; the bloom stays behind everything.
-   bloom anchor: min() keeps today's placement on ≤~1400px viewports and pins it to the
-   1480px sheet's right shoulder on ultrawide (plain calc() would regress mid-width). */
-body::before{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;
- background:radial-gradient(1400px 720px at min(85%, calc(50% + 450px)) -60px,#1C2026 0%,rgba(6,6,8,0) 60%),radial-gradient(1200px 600px at 10% 110%,#101216 0%,rgba(6,6,8,0) 60%);}
-body::after{content:"";position:fixed;inset:0;z-index:30;pointer-events:none;opacity:.15;
- background-image:var(--grain);}
-</style>
-<style>
 /* embedded faces — Latin/digits/symbols subsets only (pyftsubset, zero+tnum kept, SIL OFL);
    unicode-range gates them so CJK keeps falling through to Noto Sans SC / PingFang SC.
    Plex Mono ships 400/500/600 (+ ± ≈ ≤ ≥) so designed weights and math glyphs never fall back. */
@@ -3314,6 +3981,13 @@ body::after{content:"";position:fixed;inset:0;z-index:30;pointer-events:none;opa
 @font-face{font-family:"IBM Plex Mono";font-style:normal;font-weight:400;font-display:swap;src:url(data:font/woff2;base64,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) format("woff2");unicode-range:U+0020-007E,U+00B1,U+00B7,U+00D7,U+2013-2014,U+2026,U+2190-2193,U+2212,U+2248,U+2264-2265,U+25B2,U+25BC;}
 @font-face{font-family:"IBM Plex Mono";font-style:normal;font-weight:500;font-display:swap;src:url(data:font/woff2;base64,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) format("woff2");unicode-range:U+0020-007E,U+00B1,U+00B7,U+00D7,U+2013-2014,U+2026,U+2190-2193,U+2212,U+2248,U+2264-2265,U+25B2,U+25BC;}
 @font-face{font-family:"IBM Plex Mono";font-style:normal;font-weight:600;font-display:swap;src:url(data:font/woff2;base64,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) format("woff2");unicode-range:U+0020-007E,U+00B1,U+00B7,U+00D7,U+2013-2014,U+2026,U+2190-2193,U+2212,U+2248,U+2264-2265,U+25B2,U+25BC;}
+
+.aics-evidence{margin:12px 0;padding:12px 14px;border:1px solid var(--line);border-radius:8px}
+.aics-evidence progress{width:min(250px,100%);height:5px;accent-color:var(--accent);display:block;margin:8px 0}
+.aics-evidence summary,#memory-evidence summary{cursor:pointer;padding:9px 0;font-weight:600}
+#memory-evidence small{color:var(--mut);font-size:var(--t-xs);white-space:nowrap}
+#memory-evidence h3{font-size:var(--t-sm);margin:15px 0 6px}
+#memory-evidence details,#memory-evidence .note,.aics-evidence .note{line-height:1.65}
 </style>
 <style>
 /* ============================================================
@@ -3359,8 +4033,6 @@ body::after{content:"";position:fixed;inset:0;z-index:30;pointer-events:none;opa
   --f-disp:"Space Grotesk","Avenir Next","Noto Sans SC","PingFang SC",ui-sans-serif,system-ui,sans-serif;
   --f-ui:"Archivo",-apple-system,"Segoe UI",Roboto,"Noto Sans SC","PingFang SC",sans-serif;
   --f-mono:"IBM Plex Mono","SF Mono",ui-monospace,"Roboto Mono",monospace;
-  /* ---- atmosphere (consumed by body::after in the first style block) ---- */
-  --grain:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeComponentTransfer%3E%3CfeFuncA type='gamma' exponent='2.2'/%3E%3C/feComponentTransfer%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");   /* gamma shapes alpha contrast: paper tooth, not a brightness lift */
   /* ---- radii ---- */
   --r-card:6px; --r-ctl:6px; --r-chip:3px; --r-pill:999px;
   /* ---- shadow (used with extreme restraint) ---- */
@@ -3380,8 +4052,8 @@ body{
   font-feature-settings:"tnum" 1,"zero" 1;
   -webkit-font-smoothing:antialiased; text-rendering:optimizeLegibility;
 }
-/* every numeral is tabular & slashed-zero */
-.kpi .v,.row .pnl,.row .meta,.badge .v,td,th,.fval,.tt,.legacychip,.chip,.sub{
+/* Align numeric columns and labels. */
+.row .pnl,.row .meta,.badge .v,td,th,.fval,.tt,.legacychip,.chip,.sub{
   font-variant-numeric:tabular-nums slashed-zero;
 }
 ::-webkit-scrollbar{width:8px;height:8px}
@@ -3393,7 +4065,7 @@ body{
 ::selection{background:rgba(232,179,57,.25);color:var(--txt)}
 
 /* page width cap so editorial margins don't sprawl on ultrawide */
-header,.kpis,.wrap,#insight,#fetchwarn{max-width:1480px;margin-left:auto;margin-right:auto}
+header,.wrap,#insight,#fetchwarn{max-width:1480px;margin-left:auto;margin-right:auto}
 
 /* ============================== MASTHEAD ============================== */
 header{
@@ -3443,74 +4115,10 @@ header .sub b,header .sub .mono{
 .freshchip[data-level="watch"]{color:var(--accent);border-color:var(--chip-bd-amber)}
 .freshchip[data-level="bad"]{color:var(--red);border-color:var(--chip-bd-red)}
 
-/* ============================== KPI LEDGER STRIP ============================== */
-/* collapse 8 floating cards into ONE ruled strip with hairline dividers */
-.kpis{
-  display:grid;
-  grid-template-columns:repeat(4,1fr);
-  gap:0;
-  padding:0;
-  margin:var(--s5) var(--s7) var(--s1);
-  background:var(--panel);
-  border:1px solid var(--line);
-  border-radius:var(--r-card);
-  overflow:hidden;
-}
-.kpi{
-  position:relative;
-  background:none; border:0; border-radius:0; box-shadow:none;
-  padding:var(--s4) var(--s5);
-  border-left:1px solid var(--line);
-  border-top:1px solid var(--line);
-  transition:background-color .18s var(--ease);
-}
-/* first column + first row shed their inner rules so the strip reads as one panel */
-.kpi:nth-child(4n+1){border-left:0}
-.kpi:nth-child(-n+4){border-top:0}
-.kpi:hover{background:var(--panel2)}
-.kpi .l{
-  font-family:var(--f-ui); font-size:var(--t-xs); font-weight:600;
-  text-transform:uppercase; letter-spacing:.085em;
-  color:var(--mut); margin-bottom:8px;
-  transition:color .18s var(--ease);
-  white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
-}
-.kpi:hover .l{color:var(--txt)}
-.kpi .v{
-  font-family:var(--f-mono); font-size:var(--t-num); font-weight:500;
-  line-height:1.0; letter-spacing:var(--ls-tight); color:var(--txt);
-}
-/* the flagship semantic moment: signed hero numbers fire green/red (markup already emits .v.pos/.v.neg;
-   without these the 0-2-0 rule above silently beat the global .pos/.neg) */
-.kpi .v.pos{color:var(--green)} .kpi .v.neg{color:var(--red)}
-/* tier-2 ledger: full-width compact strip under the four decision KPIs — visible (audit truth)
-   but visually demoted so it stops competing with "did I make money" */
-.kpi-ledger{
-  grid-column:1/-1; display:flex; flex-wrap:wrap; gap:4px 24px;
-  padding:9px var(--s5) 10px; border-top:1px solid var(--line); background:var(--bg2);
-}
-.kl{display:inline-flex; align-items:baseline; gap:7px; white-space:nowrap}
-.kl-l{font-family:var(--f-ui); font-size:var(--t-xs); font-weight:600; text-transform:uppercase; letter-spacing:var(--ls-label); color:var(--mut)}
-.kl-v{font-family:var(--f-mono); font-size:var(--t-base); color:var(--txt); font-variant-numeric:tabular-nums slashed-zero}
-.kl-v.pos{color:var(--green)} .kl-v.neg{color:var(--red)}
-/* HERO: Market Value is the first cell — larger value + amber underline-tick under the label */
-.kpi:first-child .v{font-size:var(--t-num-hero)}
-.kpi:first-child .l{position:relative; padding-bottom:7px; display:inline-block}
-.kpi:first-child .l::after{
-  content:""; position:absolute; left:0; bottom:0;
-  width:26px; height:2px; background:var(--accent); border-radius:1px;
-  transform:scaleX(0); transform-origin:left; transition:transform .2s var(--ease);
-}
-body.ready .kpi:first-child .l::after{
-  transform:scaleX(1);   /* resting state lives here; backwards-fill covers the delay — hover can now transform */
-  animation:tickIn .55s var(--ease) .35s backwards;
-}
-body.ready .kpi:first-child:hover .l::after{transform:scaleX(1.6)}
-
 /* ============================== TWO-COLUMN SHELL ============================== */
 .wrap{
   display:flex; gap:20px;
-  padding:16px var(--s7) 44px;   /* one ruled left edge at x=32 down the whole band stack (header/.kpis/#insight share it) */
+  padding:16px var(--s7) 44px;   /* one ruled left edge at x=32 down the whole band stack (header/.snapshot/#insight share it) */
   align-items:flex-start;
 }
 .left{
@@ -3633,7 +4241,6 @@ body.ready .kpi:first-child:hover .l::after{transform:scaleX(1.6)}
 .ovrow{background:var(--accent-soft)}
 .ovrow .sym{color:var(--txt)}   /* was --accent; amber-on-amber-soft gave 1.7:1 contrast. White text + amber-soft bg + amber left-border still signals "this is the overview/home row" */
 .ovrow.sel{border-left-color:var(--accent)}
-/* dataFlick lives inside the prefers-reduced-motion:no-preference block (MOTION section) */
 
 /* ============================== CARDS ============================== */
 .card{
@@ -3729,7 +4336,7 @@ svg text{font-family:var(--f-mono); font-variant-numeric:tabular-nums slashed-ze
 .gl:focus-visible{outline:2px solid var(--accent); outline-offset:2px; border-radius:2px}
 .tt.gl-tt{pointer-events:auto; max-width:min(280px,80vw); white-space:normal; line-height:1.55; font-family:var(--f-ui)}
 .tt.gl-tt .gk{font-family:var(--f-disp); font-weight:600; color:var(--accent); display:block; margin-bottom:3px}
-.row:focus-visible,.seg-rail button:focus-visible,.ws-rail button:focus-visible,.tabs button:focus-visible{outline:2px solid var(--accent); outline-offset:2px; border-radius:var(--r-chip)}
+.row:focus-visible,.seg-rail button:focus-visible,.tabs button:focus-visible{outline:2px solid var(--accent); outline-offset:2px; border-radius:var(--r-chip)}
 .mk:focus-visible{outline:none;stroke:var(--accent);stroke-width:4px}
 /* interactive charts: crosshair + readout rows */
 svg.xh{cursor:crosshair}
@@ -3739,9 +4346,8 @@ svg .cxd{fill:var(--accent); stroke:var(--bg); stroke-width:1; pointer-events:no
 .tt .xr i{display:inline-block; width:8px; height:8px; border-radius:2px; margin-right:5px; vertical-align:middle}
 .tt .xr.xd{margin-top:3px; padding-top:3px; border-top:1px solid var(--hair); font-weight:600}
 @media (max-width:560px){
-  /* onboarding strip: one scrollable line on phones — meta-instruction must not push the verdict down */
-  #onboard{white-space:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none}
-  #onboard::-webkit-scrollbar{display:none} svg text{font-size:var(--t-base)} }
+
+ svg text{font-size:var(--t-base)} }
 /* sticky context pill + back-to-top */
 .ctx{position:fixed; top:calc(var(--header-h) + 12px); left:50%; transform:translateX(-50%); z-index:21; display:flex; align-items:center; gap:8px; padding:5px 12px; background:color-mix(in srgb,var(--panel2) 95%,transparent); border:1px solid var(--line); border-radius:var(--r-pill); font:600 11px/1 var(--f-ui); color:var(--mut); box-shadow:var(--sh-tt); -webkit-backdrop-filter:blur(8px); backdrop-filter:blur(8px)}
 .ctx[hidden]{display:none}
@@ -3757,17 +4363,14 @@ svg .cxd{fill:var(--accent); stroke:var(--bg); stroke-width:1; pointer-events:no
 @media (pointer:coarse){ .totop{width:48px; height:48px} svg .cx{stroke-width:1.6} }
 /* first-glance insight banner */
 #insight{margin:18px auto 0; padding:0 var(--s7)}   /* auto-centers under the 1480px cap; padding keeps the shared 32px gutter */
-#onboard-slot{max-width:1480px; margin:0 auto; padding:0 var(--s7)}
-#onboard-slot:empty{display:none}
+
 #insight:empty{display:none}
 .ib{border-left:3px solid var(--hero-tone,var(--accent))}
 .ib-row{line-height:1.7; margin:5px 0; font-size:var(--t-base); color:var(--txt)}
 .ib-lk{cursor:pointer; color:var(--accent); border-bottom:1px dotted var(--accent-line); margin-left:6px; font-size:var(--t-sm); white-space:nowrap}
 .ib-lk:hover{border-bottom-style:solid}
 .ib-lk:focus-visible{outline:2px solid var(--accent); outline-offset:2px; border-radius:2px}
-/* onboarding links go grey (dotted, amber only on hover) — the meta-instruction strip must not outshout the verdict */
-#onboard .ib-lk{color:var(--mut); border-bottom-color:var(--mut)}
-#onboard .ib-lk:hover{color:var(--accent); border-bottom-color:var(--accent)}
+
 /* THE signature tier — the page's only typographic apex, used exactly twice:
    今日要点 hero verdict + QQQ 决策台「现在」headline. Real Space Grotesk via the embedded face. */
 .verdict{font-family:var(--f-disp); font-size:clamp(17px,1.5vw,21px); line-height:1.4; font-weight:600; color:var(--txt); letter-spacing:var(--ls-tight)}
@@ -3855,7 +4458,7 @@ details.foldcard{margin:0 0 var(--s4); padding:0}
 summary{cursor:pointer; color:var(--mut); font-size:var(--t-sm); font-family:var(--f-ui); font-weight:500; padding:4px 0; list-style:none}   /* grey text, amber ▸ marker — folded reference must not claim the accent */
 summary::-webkit-details-marker{display:none}
 summary::before{content:"▸ "; color:var(--accent); font-size:10px}
-details[open] summary::before{content:"▾ "}
+details[open]>summary::before{content:"▾ "}
 .legacychip{
   font-family:var(--f-mono); font-size:var(--t-2xs);
   background:none; border:1px solid var(--chip-bd-amber); color:var(--accent-ref);   /* data-quality caveat — reference tier, not the live accent */
@@ -3918,94 +4521,94 @@ details[open] summary::before{content:"▾ "}
   content:""; position:absolute; left:12px; right:12px; bottom:-1px; height:2px;
   background:var(--accent); border-radius:1px; box-shadow:0 0 8px var(--accent-line);
 }
-/* primary workspace bar (level 1 of the two-level nav) — heavier identity than the sub-rail below it */
-.ws-rail{
-  display:flex; gap:2px; align-items:center;
-  background:var(--panel); border:1px solid var(--line);
-  border-radius:var(--r-card); padding:4px 6px; margin-bottom:8px;
-  overflow-x:auto; overflow-y:hidden; scrollbar-width:none;
-}
-.ws-rail::-webkit-scrollbar{display:none}
-.ws-rail button{
-  background:none; border:0; color:var(--mut);
-  font-family:var(--f-disp); font-size:var(--t-base,13px); font-weight:700; letter-spacing:.02em;
-  padding:9px 14px; cursor:pointer; border-radius:var(--r-chip,6px);
-  flex:none; white-space:nowrap; transition:color .16s var(--ease),background .16s var(--ease);
-}
-.ws-rail button:hover{color:var(--txt)}
-.ws-rail button.on{color:var(--accent); background:var(--bg); box-shadow:inset 0 0 0 1px var(--accent-line,var(--line))}
-/* breadcrumb lives IN the rail on overview (one 44px band instead of two) */
-.rail-here{flex:none; align-self:center; font-family:var(--f-disp); font-size:var(--t-sm); font-weight:600; color:var(--txt); padding:0 10px 0 12px; white-space:nowrap}
 .seg[hidden]{display:none}
 
-/* ============================== MOTION ============================== */
-@keyframes riseIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
-@keyframes tickIn{from{transform:scaleX(0)}to{transform:scaleX(1)}}
-@keyframes dataFlick{0%{opacity:.35}100%{opacity:1}}
-@keyframes drawIn{from{stroke-dashoffset:var(--len,1200)}to{stroke-dashoffset:0}}
-@keyframes segIn{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}
-@keyframes barIn{from{width:0}}
-@keyframes heroEdge{to{border-left-color:var(--hero-tone,var(--accent))}}   /* from-only: each gauge sweeps to its inline width; replays on panel reveal */
-
-@media (prefers-reduced-motion: no-preference){
-  /* "The Morning Open" — load order follows information priority:
-     verdict (.02s) → four decision KPIs (.04–.16s) → ledger settles (.30s) → rail + cards */
-  body.ready #insight .card{opacity:0; animation:riseIn .46s var(--ease) .02s forwards}
-  body.ready .kpi{opacity:0; animation:riseIn .46s var(--ease) forwards}
-  body.ready .kpi:nth-child(1){animation-delay:.04s}
-  body.ready .kpi:nth-child(2){animation-delay:.08s}
-  body.ready .kpi:nth-child(3){animation-delay:.12s}
-  body.ready .kpi:nth-child(4){animation-delay:.16s}
-  body.ready .kpi-ledger{opacity:0; animation:riseIn .4s var(--ease) .30s forwards}
-  body.ready .left{opacity:0; animation:riseIn .46s var(--ease) .14s forwards}
-  /* cards are JS-regenerated each render; nth-of-type keeps the stagger without re-arming via class */
-  body.ready:not(.done) .right .card{opacity:0; animation:riseIn .46s var(--ease) .32s forwards}
-  body.ready:not(.done) .right .card:nth-of-type(1){animation-delay:.06s}
-  body.ready:not(.done) .right .card:nth-of-type(2){animation-delay:.13s}
-  body.ready:not(.done) .right .card:nth-of-type(3){animation-delay:.20s}
-  body.ready:not(.done) .right .card:nth-of-type(4){animation-delay:.27s}
-  /* panel-entry settle: .segin is added by activateSeg on tab switches AND emitted directly on
-     stock-detail entry / post-load overview renders; the hidden→shown display flip restarts it */
-  .seg.segin:not([hidden]){animation:segIn .20s var(--ease)}
-  /* one-shot "data loaded" flicker on the freshly selected row's values */
-  body.ready .row.sel .pnl,body.ready .row.sel .meta{animation:dataFlick .26s ease-out}
-  /* gauges sweep to position on reveal (diverging drift bars grow from their outer edge — acceptable) */
-  body.ready .fbar .p{animation:barIn .5s var(--ease) backwards}
-  /* tab indicator blooms on activation (pseudo-element is recreated on .on toggle, so it replays) */
-  .seg-rail button.on::after,.tabs button.on::after{animation:tickIn .22s var(--ease);transform-origin:center}
-  /* trade markers acknowledge the cursor */
-  .mk{transform-box:fill-box;transform-origin:center;transition:transform .15s var(--ease),fill-opacity .15s var(--ease)}
-  .mk:hover{transform:scale(1.3);fill-opacity:1}
-  /* the verdict gets STAMPED: severity rail snaps on after the sentence lands (.46s riseIn + delay) */
-  body.ready .card.ib{border-left-color:transparent;animation:heroEdge .01s linear .55s forwards}
-  /* pen-plotter draw-in: opt-in via .draw on lead series (any svg geometry); .draw2 = the second pen,
-     delayed — market draws first, then your position follows. Dashed references stay static. */
-  body.ready svg .draw:not(.drawn),body.ready svg .draw2:not(.drawn){
-    stroke-dasharray:var(--len,1400); stroke-dashoffset:var(--len,1400);
-    animation:drawIn 1.15s var(--ease) .15s forwards;
-  }
-  body.ready svg .draw2:not(.drawn){animation-delay:.5s}
-  /* the Barometer sweeps in once with the masthead (svg is flex:1 — scaleX leaves the now-tick put) */
-  body.ready #qbar svg{transform-origin:left;animation:tickIn .6s var(--ease) .5s backwards}
-  /* KPI numerals settle after their cells rise */
-  body.ready .kpi .v{animation:dataFlick .32s ease-out backwards}
-  body.ready .kpi:nth-child(1) .v{animation-delay:.24s}
-  body.ready .kpi:nth-child(2) .v{animation-delay:.28s}
-  body.ready .kpi:nth-child(3) .v{animation-delay:.32s}
-  body.ready .kpi:nth-child(4) .v{animation-delay:.36s}
+/* ============================== COMPANY DEEP DIVE ============================== */
+.dd-toolbar{display:flex;align-items:flex-end;justify-content:space-between;gap:var(--s4);flex-wrap:wrap;margin:var(--s3) 0 var(--s5)}
+.dd-toolbar label{display:grid;gap:5px;font:600 var(--t-xs)/1.2 var(--f-ui);color:var(--mut);text-transform:uppercase;letter-spacing:var(--ls-label)}
+.dd-select{min-width:230px;background:var(--bg2);color:var(--txt);border:1px solid var(--line);border-radius:var(--r-ctl);padding:9px 11px;font:600 var(--t-base)/1.2 var(--f-ui)}
+.dd-jumps{display:flex;gap:6px;flex-wrap:wrap}
+.dd-jumps button,.dd-action{background:transparent;color:var(--mut);border:1px solid var(--line);border-radius:var(--r-pill);padding:6px 10px;font:600 var(--t-xs)/1 var(--f-ui);cursor:pointer}
+.dd-jumps button:hover,.dd-jumps button:focus-visible,.dd-action:hover,.dd-action:focus-visible{color:var(--accent);border-color:var(--accent);outline:none}
+.dd-hero{position:relative;overflow:hidden;border-top:2px solid color-mix(in srgb,var(--accent) 45%,var(--line))}
+.dd-hero::after{content:"";position:absolute;right:-90px;top:-110px;width:260px;height:260px;border:1px solid var(--hair);border-radius:50%;box-shadow:0 0 0 32px var(--hair),0 0 0 64px var(--hair);opacity:.32;pointer-events:none}
+.dd-hero>*{position:relative;z-index:1}
+.dd-thesis-grid{display:grid;grid-template-columns:minmax(0,1.45fr) minmax(260px,.55fr);gap:var(--s5);margin-top:var(--s4)}
+.dd-thesis{font:500 clamp(17px,2vw,23px)/1.45 var(--f-disp);letter-spacing:var(--ls-tight);color:var(--txt);max-width:850px}
+.dd-callout{border-left:2px solid var(--line);padding-left:var(--s4);display:grid;gap:var(--s3)}
+.dd-callout .k{font:600 var(--t-xs)/1.2 var(--f-ui);color:var(--mut);text-transform:uppercase;letter-spacing:var(--ls-label)}
+.dd-callout .v{margin-top:4px;font:500 var(--t-sm)/1.55 var(--f-ui);color:var(--txt)}
+.dd-overlay{display:grid;grid-template-columns:repeat(5,minmax(120px,1fr));border:1px solid var(--hair);border-radius:var(--r-card);overflow:hidden;margin-top:var(--s5)}
+.dd-overlay>div{min-width:0;padding:10px 12px;background:var(--bg2);border-left:1px solid var(--hair)}
+.dd-overlay>div:first-child{border-left:0}
+.dd-overlay .k{font:600 var(--t-xs)/1.2 var(--f-ui);color:var(--mut);text-transform:uppercase;letter-spacing:.04em}
+.dd-overlay .v{margin-top:5px;font:500 var(--t-base)/1.35 var(--f-mono);color:var(--txt);overflow-wrap:anywhere}
+.dd-overlay .m{margin-top:3px;font:400 var(--t-xs)/1.35 var(--f-ui);color:var(--mut)}
+.dd-snapshot-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:var(--s3);margin-top:var(--s4)}
+.dd-snapshot{background:var(--bg2);border:1px solid var(--hair);border-radius:var(--r-card);padding:var(--s4)}
+.dd-snapshot h3{margin:0 0 var(--s3);font:600 var(--t-base)/1.2 var(--f-disp);color:var(--txt)}
+.dd-snapshot dl{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:7px 12px;margin:0}
+.dd-snapshot dt{font:400 var(--t-sm)/1.35 var(--f-ui);color:var(--mut)}
+.dd-snapshot dd{margin:0;text-align:right;font:500 var(--t-sm)/1.35 var(--f-mono);color:var(--txt)}
+.dd-period-flow,.dd-guide-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:8px;margin-top:var(--s4)}
+.dd-period,.dd-guide{position:relative;background:var(--bg2);border:1px solid var(--hair);border-radius:var(--r-card);padding:11px 12px;min-width:0}
+.dd-period:not(:last-child)::after{content:"→";position:absolute;right:-8px;top:50%;transform:translate(50%,-50%);z-index:2;color:var(--faint);background:var(--panel);padding:2px;font-family:var(--f-mono)}
+.dd-period .p,.dd-guide .p{font:600 var(--t-xs)/1.2 var(--f-ui);color:var(--mut);text-transform:uppercase;letter-spacing:.04em}
+.dd-period .n{margin-top:5px;font:500 var(--t-base)/1.3 var(--f-mono);color:var(--txt)}
+.dd-period .l,.dd-guide .l{margin-top:4px;font:400 var(--t-xs)/1.45 var(--f-ui);color:var(--mut)}
+.dd-guide .move{display:grid;grid-template-columns:minmax(0,1fr) 18px minmax(0,1fr);align-items:center;gap:4px;margin-top:8px;font:500 var(--t-sm)/1.3 var(--f-mono);color:var(--txt)}
+.dd-guide .move i{font-style:normal;text-align:center;color:var(--accent)}
+.dd-ecosystem{display:grid;grid-template-columns:minmax(0,1fr) minmax(190px,.58fr) minmax(0,1fr);gap:var(--s4);align-items:stretch;margin-top:var(--s4)}
+.dd-eco-lane{border:1px solid var(--hair);border-radius:var(--r-card);background:var(--bg2);padding:var(--s4);min-width:0}
+.dd-eco-lane h3,.dd-side-group h3{margin:0 0 var(--s3);font:600 var(--t-sm)/1.2 var(--f-disp);color:var(--mut);text-transform:uppercase;letter-spacing:.05em}
+.dd-eco-node{border-top:1px solid var(--hair);padding:9px 0}
+.dd-eco-node:first-of-type{border-top:0;padding-top:0}
+.dd-eco-node:last-child{padding-bottom:0}
+.dd-eco-name{display:flex;justify-content:space-between;gap:8px;align-items:baseline;font:600 var(--t-sm)/1.3 var(--f-ui);color:var(--txt)}
+.dd-eco-ticker{font:500 var(--t-xs)/1.2 var(--f-mono);color:var(--accent)}
+.dd-eco-copy{margin-top:4px;font:400 var(--t-xs)/1.5 var(--f-ui);color:var(--mut)}
+.dd-core{display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;border:1px solid var(--accent-line);border-radius:var(--r-card);background:var(--accent-soft);padding:var(--s5)}
+.dd-core .sym{font:600 clamp(26px,4vw,40px)/1 var(--f-mono);color:var(--txt)}
+.dd-core .role{margin-top:7px;font:500 var(--t-sm)/1.45 var(--f-ui);color:var(--mut)}
+.dd-side-groups{display:grid;grid-template-columns:1fr 1fr;gap:var(--s4);margin-top:var(--s4)}
+.dd-side-group{border:1px dashed var(--line);border-radius:var(--r-card);padding:var(--s4)}
+.dd-matrix{display:grid;grid-template-columns:1fr 1fr;gap:var(--s4);margin-top:var(--s4)}
+.dd-matrix-col{border-top:2px solid var(--line);padding-top:var(--s3)}
+.dd-matrix-col.opp{border-top-color:var(--green)}
+.dd-matrix-col.risk{border-top-color:var(--red)}
+.dd-matrix-col>h3{margin:0 0 var(--s3);font:600 var(--t-base)/1.2 var(--f-disp);color:var(--txt)}
+.dd-item{border:1px solid var(--hair);border-radius:var(--r-card);background:var(--bg2);padding:var(--s4);margin-bottom:8px}
+.dd-item:last-child{margin-bottom:0}
+.dd-item h4{margin:0;font:600 var(--t-base)/1.35 var(--f-ui);color:var(--txt)}
+.dd-item p{margin:6px 0 0;font:400 var(--t-sm)/1.6 var(--f-ui);color:var(--mut)}
+.dd-item .horizon{display:inline-flex;margin-top:8px;font:600 var(--t-xs)/1 var(--f-ui);color:var(--accent);text-transform:uppercase;letter-spacing:.04em}
+.dd-invalidation{border-left:2px solid var(--line);padding-left:8px;margin-top:8px;font:400 var(--t-xs)/1.5 var(--f-ui);color:var(--mut)}
+.dd-tags{display:flex;gap:5px;flex-wrap:wrap;margin-top:8px}
+.dd-ref{font:500 var(--t-2xs)/1 var(--f-mono);color:var(--faint)}
+.dd-scenarios{display:grid;grid-template-columns:repeat(3,1fr);gap:var(--s4);margin-top:var(--s4)}
+.dd-scenario{border:1px solid var(--hair);border-top:2px solid var(--line);border-radius:var(--r-card);background:var(--bg2);padding:var(--s4)}
+.dd-scenario[data-case="bull"]{border-top-color:var(--green)}
+.dd-scenario[data-case="bear"]{border-top-color:var(--red)}
+.dd-scenario h3{margin:0;font:600 var(--t-md)/1.25 var(--f-disp);color:var(--txt)}
+.dd-scenario .case{font:600 var(--t-xs)/1 var(--f-ui);color:var(--mut);text-transform:uppercase;letter-spacing:var(--ls-label)}
+.dd-scenario ul,.dd-monitor ul{margin:8px 0 0;padding-left:18px;color:var(--mut);font:400 var(--t-sm)/1.6 var(--f-ui)}
+.dd-monitor-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:var(--s4);margin-top:var(--s4)}
+.dd-monitor{border:1px solid var(--hair);border-radius:var(--r-card);padding:var(--s4);background:var(--bg2)}
+.dd-monitor h3{margin:0;font:600 var(--t-base)/1.2 var(--f-disp);color:var(--txt)}
+.dd-monitor li{margin-bottom:7px}
+.dd-monitor .box{display:inline-block;width:16px;margin-left:-18px;color:var(--faint);font-family:var(--f-mono)}
+.dd-evidence-type{font:600 var(--t-2xs)/1 var(--f-ui);text-transform:uppercase;letter-spacing:.04em;color:var(--mut)}
+.dd-source-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:8px;margin:0;padding:0;list-style:none}
+.dd-source-list li{border:1px solid var(--hair);border-radius:var(--r-card);padding:10px 11px;background:var(--bg2);font:400 var(--t-sm)/1.5 var(--f-ui);color:var(--mut)}
+.dd-source-list a{color:var(--txt);text-decoration:none;border-bottom:1px dotted var(--mut)}
+.dd-source-list a:hover,.dd-source-list a:focus-visible{color:var(--accent);border-color:var(--accent);outline:none}
+@media (max-width:980px){
+ .dd-overlay{grid-template-columns:repeat(2,1fr)}.dd-overlay>div{border-top:1px solid var(--hair)}.dd-overlay>div:nth-child(odd){border-left:0}.dd-overlay>div:nth-child(-n+2){border-top:0}
+ .dd-ecosystem{grid-template-columns:1fr}.dd-core{order:-1;min-height:120px}.dd-side-groups,.dd-matrix,.dd-scenarios,.dd-monitor-grid{grid-template-columns:1fr}
+ .dd-period:not(:last-child)::after{display:none}.dd-thesis-grid{grid-template-columns:1fr}.dd-callout{grid-template-columns:1fr 1fr}
 }
-@media (prefers-reduced-motion: reduce){
-  body.ready .kpi,body.ready .left,body.ready:not(.done) .right .card,
-  body.ready #insight .card,body.ready .kpi-ledger{opacity:1;animation:none}
-  .kpi:first-child .l::after{transform:scaleX(1);animation:none}
-  .seg{animation:none!important}
-  .fbar .p{animation:none}
-  .seg-rail button.on::after,.tabs button.on::after{animation:none}
-  .mk{transition:none}
-  body.ready .card.ib{animation:none;border-left-color:var(--hero-tone,var(--accent))}
-  #qbar svg{animation:none}
-  .kpi .v{animation:none}
-  *{scroll-behavior:auto}
+@media (max-width:560px){
+ .dd-select{min-width:0;width:100%}.dd-toolbar,.dd-toolbar label{width:100%}.dd-overlay{grid-template-columns:1fr}.dd-overlay>div{border-left:0!important;border-top:1px solid var(--hair)!important}.dd-overlay>div:first-child{border-top:0!important}.dd-callout{grid-template-columns:1fr}.dd-side-groups{grid-template-columns:1fr}.dd-guide .move{grid-template-columns:1fr}.dd-guide .move i{text-align:left;transform:rotate(90deg);width:18px}
 }
 
 /* ============================== RESPONSIVE ============================== */
@@ -4021,11 +4624,7 @@ details[open] summary::before{content:"▾ "}
 .attn-inline{display:none}
 /* Tablet / landscape phone breakpoint: extend to landscape iPhones (max-height:500px) so they don't drop into desktop layout */
 @media (max-width:980px), (orientation:landscape) and (max-height:500px){
-  .kpis{grid-template-columns:repeat(2,1fr)}
-  .kpi:nth-child(4n+1){border-left:1px solid var(--line)}
-  .kpi:nth-child(2n+1){border-left:0}
-  .kpi:nth-child(-n+4){border-top:1px solid var(--line)}
-  .kpi:nth-child(-n+2){border-top:0}
+
   .wrap{flex-direction:column}
   .right{order:1;width:100%}            /* show 今日要点 / overview BEFORE the holdings rail on small screens */
   .left{order:2; width:100%; position:static}
@@ -4037,17 +4636,10 @@ details[open] summary::before{content:"▾ "}
 }
 /* Phone breakpoint: also fires on landscape iPhones so the mobile chrome diet applies there too */
 @media (max-width:560px), (orientation:landscape) and (max-height:500px){
-  /* phone: single-column KPIs with clamped values, no clipping */
-  .kpis{margin:12px 12px 4px}   /* 2-col grid from the ≤980 block applies — first decision card returns to the fold */
-  /* on a stock detail view, the portfolio-wide KPI strip is irrelevant context — hide it so stock data is the first thing seen.
-     Push #right down by the header height so the sticky viewbar (top:84) doesn't render behind the sticky header at scrollY=0 */
-  body[data-view="stock"] .kpis{display:none}
+
   body[data-view="stock"] .right{padding-top:8px}   /* small breathing room above viewbar at top of page */
   body[data-view="stock"] .wrap{padding-top:var(--s3)}
-  .kpi{padding:12px 14px}
-  .kpi .v{font-size:18px; white-space:normal; overflow-wrap:anywhere}
-  .kpi:first-child .v{font-size:20px}
-  .kpi-ledger{padding:9px 14px; gap:3px 18px}
+
   .wrap{padding:var(--s3) var(--s3) var(--s7); gap:var(--s3)}
   /* MOBILE CHROME DIET: ~80px saved before content shows.
      header: padding tightened, .sub hidden, h1 ticked down — claws back ~36px
@@ -4084,9 +4676,7 @@ details[open] summary::before{content:"▾ "}
   }
   .seg-rail::after{content:"›"; position:sticky; right:0; padding:6px 8px; color:var(--mut); background:linear-gradient(90deg,transparent,var(--bg) 40%); pointer-events:none; align-self:center; font-size:18px}
   .seg-rail button{flex:0 0 auto; min-height:44px; padding:13px 14px; font-size:var(--t-base); scroll-snap-align:start}   /* 44pt min-height for one-handed thumb hits */
-  /* workspace bar: same horizontally-scrollable pattern + 44pt targets as the sub-rail */
-  .ws-rail{flex-wrap:nowrap; overflow-x:auto; overflow-y:hidden; -webkit-overflow-scrolling:touch}
-  .ws-rail button{flex:0 0 auto; min-height:44px; padding:12px 14px; font-size:var(--t-base)}
+
   /* bigger touch targets */
   .tabs button{padding:14px 6px; min-height:44px}
   .row{padding:14px 14px; min-height:44px}
@@ -4111,8 +4701,6 @@ details[open] summary::before{content:"▾ "}
   /* keep the floating context pill visible on mobile — it doubles as a back-button when in a stock view */
   .ctx{right:8px; left:auto; transform:none; max-width:70vw; font-size:var(--t-sm); padding:9px 14px; cursor:pointer; min-height:var(--tap-min)}
   #insight{margin:12px 12px 0}
-  /* phone KPI strip: single-column is vertically cheap → keep the FULL ledger
-     (realized P&L / dividends / deposits are the truth the strip exists to show) */
   /* dense secondary tables: priority-column drops so decision columns survive 390px */
   .seg[data-seg="sig"] table th:nth-child(8),.seg[data-seg="sig"] table td:nth-child(8){display:none}
   /* transaction evidence is audit data: quantity, execution price and amount stay visible via horizontal scroll */
@@ -4123,20 +4711,206 @@ details[open] summary::before{content:"▾ "}
   .seg[data-seg="aics"] .chartbox,.seg[data-seg="mom"] .chartbox{overflow-x:auto}
   .ctx{top:calc(var(--header-h) + 8px);right:8px;left:auto;transform:none}
 }
+/* Account snapshot and navigation */
+header{background:var(--bg);backdrop-filter:none;-webkit-backdrop-filter:none}
+header h1{align-items:center}
+.finder-trigger{margin-left:auto;display:inline-flex;align-items:center;gap:14px;min-height:38px;padding:6px 13px;border:1px solid var(--line);border-radius:8px;background:var(--panel);color:var(--txt);font:600 13px var(--f-ui);cursor:pointer}
+.finder-trigger kbd{font:11px var(--f-mono);color:var(--mut)}
+.finder-trigger:hover,.finder-grid button:hover{background:var(--panel2);border-color:var(--accent-line)}
+.finder-trigger:focus-visible,.snapshot :focus-visible,.analysis-nav select:focus-visible,#finder :focus-visible,.score-mode:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.snapshot{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);max-width:1416px;width:calc(100% - 2 * var(--s7));margin:22px auto 0;overflow:hidden;border:1px solid var(--line);border-radius:12px;background:var(--panel)}
+.snapshot-account,.snapshot-exposure{min-width:0;padding:22px clamp(18px,2vw,32px)}
+.snapshot-account{background:linear-gradient(118deg,var(--panel2),var(--panel) 72%)}
+.snapshot-meta,.exposure-head{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap}
+.snapshot-meta>span,.exposure-head strong{margin:0;font:650 15px var(--f-ui)}
+.snapshot-meta time,.exposure-head>span{font:12px var(--f-ui);color:var(--mut)}
+.balance-label{margin:15px 0 2px;color:var(--mut2);font-size:13px}
+.balance{font:500 clamp(33px,3.4vw,54px)/1.15 var(--f-mono);letter-spacing:-.055em;font-variant-numeric:tabular-nums}
+.account-metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:18px 0 0}
+.account-metrics dt,.ledger-grid>div>span{color:var(--mut);font-size:12px}
+.account-metrics dd{margin:4px 0 0;font:500 clamp(14px,1.3vw,20px)/1.4 var(--f-mono);letter-spacing:-.035em}
+.snapshot-exposure{border-left:1px solid var(--line)}
+.exposure-head{justify-content:space-between;margin-bottom:10px}
+.exposure-head{cursor:pointer}
+.exposure-head::before{display:none}
+.exposure-head strong::before{content:"▸";display:inline-block;margin-right:8px;color:var(--accent);font-size:12px}
+.snapshot-exposure[open] .exposure-head strong::before{transform:rotate(90deg)}
+.exposure-axis{color:var(--mut);font-size:11px;margin-bottom:3px}
+.weight-row{display:grid;grid-template-columns:minmax(5em,auto) 1fr 5em;align-items:center;gap:12px;width:100%;min-height:29px;color:var(--txt);border:0;background:none;padding:3px 0;text-align:left;font:500 13px var(--f-mono);cursor:pointer}
+.weight-row>span:last-child{text-align:right;color:var(--mut2)}
+.weight-row:hover b,.text-action:hover{color:var(--accent)}
+.weight-track{display:block;height:6px;background:var(--bg2);border-radius:4px;overflow:hidden}
+.weight-track i{display:block;height:100%;border-radius:inherit;background:var(--accent)}
+.text-action{display:inline-block;color:var(--mut2);border:0;padding:5px 0;background:transparent;font:600 12px var(--f-ui);cursor:pointer}
+.snapshot-ledger{grid-column:1/-1;border-top:1px solid var(--line);background:var(--bg2);padding:0 clamp(18px,2vw,32px)}
+.snapshot-ledger summary,.snapshot-exposure .text-action{cursor:pointer}
+.snapshot-ledger summary{padding:8px 0;color:var(--mut2);font-size:12px}
+.ledger-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:14px 20px;padding:8px 0 18px}
+.ledger-grid b{display:block;margin-top:3px;font:500 15px var(--f-mono)}
+.ledger-source{color:var(--mut);padding:0 0 14px;font-size:12px}
+body[data-view="stock"] .snapshot,body[data-view="ov"]:not([data-tool="score"]) .snapshot{display:none}
+.home-link{display:inline-flex;align-items:baseline;gap:10px;color:inherit;text-decoration:none}
+.home-link:focus-visible,.freshchip:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+button.freshchip{background:var(--panel);cursor:pointer}
+#data-diagnostics{scroll-margin-top:calc(var(--header-h) + 66px)}
+#insight{margin:12px auto 0}
+#insight .ib{padding:12px 16px;margin:0;background:var(--bg2);border-left-color:var(--hero-tone)}
+.brief-main{display:flex;align-items:baseline;gap:14px;flex-wrap:wrap}
+.brief-title{font:650 var(--t-sm) var(--f-ui);color:var(--mut2)}
+.brief-main .verdict{font-size:var(--t-md);font-weight:600}
+#insight .ib details{margin-top:3px!important}
+.analysis-nav{display:flex;gap:10px;align-items:center;position:sticky;top:var(--header-h);z-index:14;background:var(--bg);padding:5px 0 8px;margin-bottom:8px}
+.analysis-nav select{max-width:42%;min-height:40px;padding:0 8px;border:1px solid var(--line);border-radius:7px;background:var(--panel);color:var(--txt);font:600 13px var(--f-ui);cursor:pointer}
+.analysis-nav .seg-rail{position:static;flex:1;min-width:0;margin:0;background:var(--panel);box-shadow:none}
+.analysis-nav .seg-rail button.on{background:var(--accent-soft)}
+.tool-source{display:flex;gap:3px 18px;flex-wrap:wrap;margin:0 0 12px;padding:8px 12px;border-left:2px solid var(--accent-ref);color:var(--mut2);background:var(--bg2);font:12px/1.55 var(--f-ui)}
+.tool-source b{color:var(--txt)}
+#aics-company-panel li{overflow-wrap:anywhere}
+.research-heading{display:flex;justify-content:space-between;align-items:center;gap:18px;flex-wrap:wrap}
+.research-heading h2{margin:0;font:650 clamp(20px,2vw,28px)/1.2 var(--f-ui);color:var(--txt)}
+.research-heading p,.research-heading label{margin:5px 0 0;font:13px/1.55 var(--f-ui);color:var(--mut)}
+.research-heading label{display:grid;gap:4px;min-width:120px}
+.research-heading select{max-width:100%;min-width:120px;min-height:42px}
+.val-intro,.report-card{border-top:2px solid var(--accent-ref)}
+.val-intro .badges{margin:12px 0}
+#valuation-selection{scroll-margin-top:calc(var(--header-h) + 64px)}
+.val-disclosure{font:13px/1.65 var(--f-ui);color:var(--mut);padding-top:8px;border-top:1px solid var(--line)}
+.val-compare{margin:12px 0;border:1px solid var(--line);border-radius:var(--r-card);background:var(--panel)}
+.val-compare>summary{padding:13px 16px;font-weight:600;color:var(--txt);cursor:pointer}
+.val-compare>summary span{font:12px var(--f-ui);color:var(--mut);margin-left:12px}
+.val-rows{padding:0 12px 12px}
+.val-rows [aria-current=true]{background:var(--accent-soft)}
+.val-range{margin:12px 0 0;padding:14px 16px;border-radius:8px;background:var(--bg2);border:1px solid var(--line)}
+.val-range figcaption,.report-period,.report-links{display:flex;align-items:center;flex-wrap:wrap;gap:6px 15px}
+.val-range figcaption{justify-content:space-between;font:13px/1.5 var(--f-ui)}
+.val-range figcaption span,.report-period span,.report-links{color:var(--mut)}
+.range-track{position:relative;height:20px;margin:12px 0 8px}
+.range-track:before,.range-band{content:"";position:absolute;top:8px;height:4px;border-radius:4px}
+.range-track:before{inset-inline:0;background:var(--line)}
+.range-band{background:var(--accent-ref)}
+.range-tick{position:absolute;top:4px;height:12px;width:2px;background:var(--accent-ref)}
+.range-dot,.range-spot{display:inline-block;background:var(--accent);width:9px;height:9px;border-radius:50%}
+.range-spot{position:absolute;top:4px;transform:translateX(-50%);width:13px;height:13px;border:2px solid var(--panel)}
+.range-values,.report-values{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:0}
+.range-values dt,.report-values dt{color:var(--mut);font:12px/1.5 var(--f-ui)}
+.range-values dd,.report-values dd{margin:2px 0 0;font:550 15px/1.5 var(--f-mono);overflow-wrap:anywhere}
+.range-values>div:nth-child(2){text-align:center}.range-values>div:last-child{text-align:right}
+.report-period{margin:18px 0 10px}.report-period b{font:650 20px var(--f-mono)}.report-period span,.report-links{font-size:12px}
+.report-values{grid-template-columns:repeat(4,minmax(0,1fr));padding:14px 0;border-block:1px solid var(--line)}
+.report-links{margin-top:12px}.report-links a{color:var(--accent-ref);text-decoration:underline}
+.research-asof{display:block;color:var(--mut);font:11px/1.5 var(--f-mono);margin-top:4px}
+.research-asof.review{color:var(--accent)}.tool-source em{font-style:normal}
+@media(prefers-reduced-motion:no-preference){#valuation-selection>div:first-child,#held-report-detail>.report-period{animation:research-in .16s ease-out}@keyframes research-in{from{opacity:.6;transform:translateY(3px)}to{opacity:1;transform:none}}}
+@media(max-width:680px){.research-heading{align-items:stretch;gap:6px}.research-heading label{width:100%}.report-values{grid-template-columns:repeat(2,minmax(0,1fr))}.val-range{padding:12px}.range-values dd{font-size:13px}}
+
+.tool-source[hidden]{display:none}
+.score-mode{display:flex;align-items:center;gap:6px;min-height:32px;margin-left:auto;color:var(--mut2);cursor:pointer;font-size:var(--t-sm)}
+.score-mode input{accent-color:var(--accent)}
+.decision-board:not(.expanded) .score-tablewrap :is(th,td):is(:nth-child(5),:nth-child(6),:nth-child(7),:nth-child(9),:nth-child(11)){display:none}
+.decision-board:not(.expanded) .smc-extra{display:none}
+#optsec summary{cursor:pointer}
+/* Native dialog handles focus trapping, Escape and background inertness. */
+#finder{width:min(670px,calc(100% - 24px));max-height:min(78vh,760px);max-height:min(78dvh,760px);padding:20px;border:1px solid var(--line);border-radius:14px;color:var(--txt);background:var(--panel);box-shadow:var(--sh-lift)}
+#finder[open]{display:flex;flex-direction:column}
+#finder::backdrop{background:rgb(0 0 0 / .7)}
+body:has(#finder[open]){overflow:hidden}
+.finder-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px}
+.finder-head h2{margin:0;font:650 20px var(--f-ui)}
+.finder-head button{min-width:40px;min-height:38px;border:0;border-radius:6px;background:var(--bg2);color:var(--mut2);font-size:23px;cursor:pointer}
+#finder-query{flex:none;width:100%;min-height:44px;border:1px solid var(--line);border-radius:7px;padding:0 12px;color:var(--txt);background:var(--bg);font:15px var(--f-ui)}
+#finder-count,.finder-grid small{color:var(--mut);font-size:12px}
+#finder-count{padding:10px 0 4px}
+#finder-results{overflow:auto;overscroll-behavior:contain;min-height:0;padding:4px}
+#finder-results h3{margin:12px 0 6px;color:var(--mut2);font:600 13px var(--f-ui)}
+.finder-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+.finder-grid button{min-width:0;min-height:48px;padding:8px 10px;border:1px solid var(--hair);border-radius:6px;background:var(--bg2);text-align:left;color:var(--txt);cursor:pointer}
+.finder-grid b,.finder-grid small{display:block;line-height:1.45}
+.finder-grid b{font:600 14px var(--f-ui);margin-bottom:3px}
+@media (max-width:760px){
+ .snapshot{width:calc(100% - 24px);margin-top:12px}
+ .snapshot-account,.snapshot-exposure{padding:16px}
+ .snapshot-meta{gap:4px 10px}
+ .account-metrics{grid-template-columns:auto auto;gap:6px 12px}
+ .account-metrics>div:last-child{grid-column:1/-1}
+ .finder-trigger kbd,.h1-en{display:none}
+}
+@media (max-width:560px){
+ header{gap:6px;padding-bottom:10px}
+ header h1{font-size:16px;gap:6px}
+ header h1 #qbar-name{display:none}
+ #qbar::after{top:-4px}
+ .freshchip{min-height:32px}
+ .finder-trigger{font-size:12px;padding:0 9px;min-height:44px}
+ .snapshot{grid-template-columns:minmax(0,1fr)}
+ .snapshot-account{padding:14px 16px}
+ .snapshot-meta time{font-size:11px}
+ .balance-label{margin-top:10px}
+ .account-metrics{grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-top:10px}
+ .account-metrics>div:last-child{grid-column:auto}
+ .account-metrics dd{font-size:clamp(11px,3.4vw,16px)}
+ .snapshot-exposure{border-left:0;border-top:1px solid var(--line);padding:8px 16px}
+ .exposure-head{min-height:44px;margin:0;align-items:center}
+ .weight-row{min-height:44px}
+ .snapshot-exposure .text-action,.snapshot-ledger summary,#insight summary{min-height:44px;align-content:center}
+ .analysis-nav{gap:5px}
+ .analysis-nav select{min-height:44px;max-width:34%}
+ .analysis-nav .seg-rail button{padding-inline:10px}
+ #insight{padding:0 12px}
+ .brief-main{gap:3px 8px}
+ .brief-main .verdict{font-size:14px}
+ .finder-grid{grid-template-columns:1fr}
+ #finder{padding:14px}
+ .score-mode{min-height:44px}
+}
+@media (prefers-reduced-motion:no-preference){
+ @keyframes panel-entry{from{opacity:.65;transform:translateY(3px)}to{opacity:1;transform:none}}
+ @keyframes bar-entry{from{transform:scaleX(0)}to{transform:scaleX(1)}}
+ .seg.segin:not([hidden]),#finder[open]{animation:panel-entry .16s ease-out}
+ .weight-track i{transform-origin:left;animation:bar-entry .28s var(--ease)}
+}
+@media (prefers-reduced-motion:reduce){
+ *,*::before,*::after{scroll-behavior:auto!important;animation:none!important;transition:none!important}
+}
+
+.account-rollup{max-width:1416px;width:calc(100% - 2 * var(--s7));margin:10px auto 0;border-bottom:1px solid var(--line)}
+.account-rollup>summary{padding:10px 4px;cursor:pointer;color:var(--mut);font-size:var(--t-sm)}
+.account-rollup>summary strong{margin-left:14px;color:var(--txt);font:500 var(--t-sm) var(--f-mono)}
+.account-rollup .snapshot{width:100%;margin:0 0 10px}
+body[data-view="stock"] .account-rollup,body[data-view="ov"]:not([data-tool="score"]) .account-rollup{display:none}
+.decision-replay{padding:clamp(14px,2.2vw,26px)}
+.replay-head,.replay-controls,.replay-question{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.replay-controls label{display:flex;align-items:center;gap:6px;font-size:var(--t-sm);color:var(--mut)}
+.replay-controls select{background:var(--bg2);color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:5px 8px;min-height:36px}
+.replay-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;margin:18px 0;border-block:1px solid var(--line);padding:16px 0}
+.replay-grid section+section{border-left:1px solid var(--line);padding-left:14px}
+.replay-grid h3,.replay-question strong{font-size:var(--t-sm);font-weight:600;color:var(--mut);margin:0 0 4px}
+.replay-grid strong{font:600 clamp(18px,2.2vw,27px) var(--f-ui);color:var(--txt)}
+.replay-grid p,.replay-question p{margin:5px 0 0;font-size:var(--t-sm);line-height:1.55}
+.replay-question{align-items:flex-end;padding:2px 0 12px}
+.replay-question p{font-size:var(--t-md);color:var(--txt)}
+.replay-detail{border-top:1px solid var(--hair);margin-top:6px}
+.replay-detail>summary{padding:10px 0 0;cursor:pointer;color:var(--mut);font-size:var(--t-sm)}
+.replay-detail p{line-height:1.65}
+@media(max-width:650px){.account-rollup{width:calc(100% - 24px)}.replay-grid{grid-template-columns:1fr;gap:0;margin:12px 0;padding:0}.replay-grid section{display:grid;grid-template-columns:1fr auto;align-items:baseline;padding:10px 0}.replay-grid section+section{border-left:0;padding-left:0;border-top:1px solid var(--hair)}.replay-grid p{grid-column:1/-1}.replay-controls select{min-height:44px}.replay-detail>summary{min-height:44px}}
 </style>
 </head>
 <body>
 <a class="skip" href="#main" onclick="event.preventDefault();const m=document.getElementById('main');if(m){m.setAttribute('tabindex','-1');m.focus({preventScroll:false});m.scrollIntoView();}">跳到主要内容</a>
 <header>
- <h1>投资组合时间线<span class="h1-en">Portfolio Timeline</span><span id="qbar-name" aria-hidden="true"></span></h1>
- <span id="freshchip" class="chip freshchip" data-level="fresh" role="status" aria-live="polite"></span>
- <span class="sub" id="rangelbl"></span>
+ <h1><a class="home-link" href="#/portfolio/score" aria-label="投资组合时间线 · 返回总览" onclick="if(!event.metaKey&&!event.ctrlKey&&!event.shiftKey&&!event.altKey){event.preventDefault();ovGo('score');}">投资组合时间线<span class="h1-en">Portfolio Timeline</span></a><span id="qbar-name" aria-hidden="true"></span></h1>
+ <button type="button" id="freshchip" class="chip freshchip" data-level="fresh" onclick="openDiagnostics()"></button>
+ <button type="button" class="finder-trigger" id="open-finder" aria-haspopup="dialog">查找工具与持仓 <kbd id="finder-shortcut" aria-hidden="true"></kbd></button>
  <div id="qbar" title="QQQ 近60日趋势状态带（绿=多头 · 暖琥珀=过热 · 红=破21 · 灰=转换）— 琥珀竖线=今天 · 点击打开 QQQ 决策台" role="button" tabindex="0" aria-label="QQQ 近60日趋势状态带 · 点击打开决策台" onclick="ovGo('qt')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();ovGo('qt');}"></div>
 </header>
+<template id="portfolio-tabs"><button data-seg="score" title="每只持仓今天值不值得你看一眼">决策一览</button><button data-seg="decide" title="现金部署 · 择时 · 多视角量化裁决：理性该买什么">决策分析</button><button data-seg="fin" title="FMP 财务质量、财报记录与下一财报风险评分">财务状态</button><button data-seg="valuation" title="全持仓 Bear / Base / Bull、草案买入带与草案减仓带">估值区间</button><button data-seg="aisemi" title="AI 半导体产业链量化评分与资金瀑布">AI半导体</button><button data-seg="aics" title="AI 半导体资金流图谱、评分、情景和预警">AICS产业链</button><button data-seg="deepdive" title="公司论点、财务变化、上下游风险与证据账本">公司深研</button><button data-seg="aiwatch" title="AI 旧能力重估观察池：价格刷新、评分、闸门">AI观察池</button><button data-seg="memflow" title="韩国股市、Samsung 与 SK hynix 的六个月杠杆压力、资金流和清洗审计">存储杠杆·资金流</button><button data-seg="qt" title="QQQ 判断趋势，TQQQ/期权做执行">QQQ/TQQQ</button><button data-seg="mass" title="价格是否仍围绕成交重心运行，以及概率边界在哪里">重心边界</button><button data-seg="nw" title="我现在到底有多少钱（含现金 / 期权）">净值·账户</button><button data-seg="cmp" title="我跑赢大盘了吗">指数对比</button><button data-seg="mom" title="Momentum Top-3 策略、回测、当前信号和分批建仓进度">动量策略</button><button data-seg="pfib" title="整个组合的动能强弱与节奏（技术参考，非投资建议）">技术·节奏</button><button data-seg="sig" title="各持仓最近的技术信号">持仓信号</button><button data-seg="risk" title="哪只仓位贡献了最多波动">波动贡献</button><button data-seg="struct" title="钱和风险其实集中在哪几个主题">结构</button><button data-seg="beh" title="我的择时帮了还是拖了后腿">行为决策</button><button data-seg="journal" title="把你自己的交易当成诚实反馈：决策质量 vs 结果 + 成熟度评分 + 每周复盘">交易日志</button><button data-seg="rebal" title="该不该调仓、怎么调回我设的区间">再平衡计划</button></template>
+<dialog id="finder" aria-labelledby="finder-title">
+ <div class="finder-head"><h2 id="finder-title">查找工具与持仓</h2><button type="button" aria-label="关闭" onclick="this.closest('dialog').close()">×</button></div>
+ <input type="search" id="finder-query" aria-label="搜索工具、代码或公司" placeholder="搜索工具、代码或公司…" autocomplete="off" autofocus>
+ <div id="finder-count" role="status"></div><div id="finder-results"></div>
+</dialog>
 <div id="fetchwarn"></div>
 <div id="insight"></div>
-<div class="kpis" id="kpis"></div>
-<div id="onboard-slot"></div>
+<details class="account-rollup"><summary><span>账户快照</span><strong id="balance-peek"></strong></summary><section id="kpis" class="snapshot" aria-label="账户快照"></section></details>
 <main id="main" class="wrap">
  <nav class="left" aria-label="持仓列表">
    <div class="controls">
@@ -4175,7 +4949,9 @@ const ppf=n=>n==null?'—':(n>=0?'+':'−')+Math.abs(n).toFixed(2)+'pp';   // pe
 const cls=n=>n>0?'pos':(n<0?'neg':'');
 const chipBd=c=>({'#4FB286':'var(--chip-bd-green)','#E5707A':'var(--chip-bd-red)','#E8B339':'var(--chip-bd-amber)'}[c]||(c+'66'));   // one tinted-chip border convention
 const S=DATA.summary, ACCOUNT=DATA.account||null, D0=S.dateRange[0], D1=S.dateRange[1];
-const PRM=!!(window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches);   // JS-driven smooth scrolls must honor it too (CSS *{scroll-behavior:auto} can't reach scrollTo options)
+const motionPreference=matchMedia('(prefers-reduced-motion: reduce)');
+let PRM=motionPreference.matches;
+motionPreference.addEventListener('change',event=>{PRM=event.matches;});
 function artifactHealthEntries(){
  const H=DATA.artifactHealth;if(!H)return[];
  let rows=[];
@@ -4239,11 +5015,11 @@ function runtimeFreshness(){
 }
 const FRESH=runtimeFreshness();
 const freshChip=document.getElementById('freshchip');
-if(freshChip){freshChip.dataset.level=FRESH.level;freshChip.textContent=(FRESH.level==='fresh'?'● ':'⚠ ')+FRESH.label;freshChip.title=(FRESH.reasons.join(' · ')||'价格、账户快照与生成时间在可用窗口内')+(S.generatedAt?' · generated '+S.generatedAt:'');if(FRESH.level!=='fresh')freshChip.setAttribute('role','alert');}
+if(freshChip){freshChip.dataset.level=FRESH.level;freshChip.textContent=(FRESH.level==='fresh'?'● ':'⚠ ')+FRESH.label;freshChip.title=(FRESH.reasons.join(' · ')||'价格、账户快照与生成时间在可用窗口内')+(S.generatedAt?' · generated '+S.generatedAt:'');freshChip.setAttribute('aria-label',FRESH.label+' · 查看数据新鲜度和计算口径');}
 const priceSrc=S.priceMode==='mark-to-market'
  ? `股票市值 Yahoo refreshed <b>${esc(S.priceAsOf)}</b> · 期权/现金 Fidelity 快照`
  : `股票市值 Fidelity 快照 · 图表价格 Yahoo Finance`;
-document.getElementById('rangelbl').innerHTML=`数据窗口 <b>${esc(D0)} → ${esc(D1)}</b> · ${priceSrc}${ACCOUNT&&ACCOUNT.asOf?` · 账户快照 <b>${esc(ACCOUNT.asOf)}</b>`:''} · 共 ${S.numStocks} 只标的（持有 ${S.numHeld}）`;
+const snapshotSource=`数据窗口 <b>${esc(D0)} → ${esc(D1)}</b> · ${priceSrc}${ACCOUNT&&ACCOUNT.asOf?` · 账户快照 <b>${esc(ACCOUNT.asOf)}</b>`:''} · 共 ${S.numStocks} 只标的（持有 ${S.numHeld}）`;
 // loud banner when Yahoo prices are stale — trader must NOT mistake yesterday's numbers for live
 if(S.fetchOK===false||S.fetchStale){
  const reason=esc(S.fetchReason||'缓存价格');
@@ -4254,18 +5030,21 @@ if(S.fetchOK===false||S.fetchStale){
  }
 }
 
-// Two-tier KPI strip. Tier 1 answers "did I make money / am I winning" at full size;
-// tier 2 is the accounting ledger — kept visible (it's the audit truth) but demoted so it
-// no longer competes with the four decision numbers.
+// Account snapshot, equity weights and the expandable ledger use the same broker payload.
 const qualityChip=(value,label)=>{const s=String(value||'unknown').toLowerCase(),good=s==='complete'||s==='high',bad=s==='low'||s==='unavailable'||s.startsWith('unavailable-'),c=good?'var(--green)':(bad?'var(--red)':'var(--accent)');return `<span class="chip" style="margin-left:5px;color:${c};border-color:${good?'var(--chip-bd-green)':(bad?'var(--chip-bd-red)':'var(--chip-bd-amber)')}">${esc(label||value||'unknown')}</span>`;};
-const kpis=[
- [ACCOUNT?'账户快照算术总额':'股票市值 (不含现金/期权)',fmt(ACCOUNT?ACCOUNT.netWorthWhole:S.marketValue),''],
- [S.priceMode==='mark-to-market'?'未实现盈亏 (Yahoo重估)':'未实现盈亏 (券商实际)',fmt(S.unrealized),cls(S.unrealized)],
- ['区间收益 (时间加权) '+qualityChip((S.twrQuality||{}).status,(S.twrQuality||{}).status==='complete'?'完整':'待核'),pct(S.curReturn),cls(S.curReturn)],
- ['超额 vs 标普',(S.spReturn==null?'—':ppf(S.curReturn-S.spReturn)),(S.spReturn==null?'':cls(S.curReturn-S.spReturn))],
-];
+const accountEstimateApplied=ACCOUNT&&+(ACCOUNT.unsettledActivityCashApplied||0);
+const balanceLabel=ACCOUNT?(accountEstimateApplied?'调整后账户估值（估计）':(S.priceMode==='mark-to-market'?'全账户估值（股票重估）':'全账户净值（券商快照）')):'股票市值';
+const balance=ACCOUNT?(accountEstimateApplied?ACCOUNT.adjustedNetWorthWhole:ACCOUNT.brokerReconstructedNetWorth??ACCOUNT.netWorthWhole):S.marketValue;
+document.getElementById('balance-peek').textContent=fmt(balance)+' · '+(S.priceAsOf||D1);
+const returnQuality=S.twrQuality||{};
+const returnWindow=returnQuality.usableSessions<2?'连续估值不足两个交易日':
+ (returnQuality.seriesStart&&returnQuality.seriesEnd?`${esc(returnQuality.seriesStart)} — ${esc(returnQuality.seriesEnd)}`:'');
 const kpiLedger=[
+ ['区间收益（时间加权） '+qualityChip(returnQuality.status,returnQuality.status==='complete'?'完整':returnWindow||'待核'),pct(S.curReturn),cls(S.curReturn)],
+ ['超额 vs 标普',S.spReturn==null?'—':ppf(S.curReturn-S.spReturn),S.spReturn==null?'':cls(S.curReturn-S.spReturn)],
  ['股票市值',fmt(ACCOUNT?ACCOUNT.equity:S.marketValue),''],
+ ['券商 CSV 重建总额',ACCOUNT?fmt(ACCOUNT.brokerReconstructedNetWorth??ACCOUNT.netWorthWhole):'—',''],
+ ['未结算活动现金估计',ACCOUNT?fmt(ACCOUNT.unsettledActivityCashApplied||0):'—',ACCOUNT?cls(ACCOUNT.unsettledActivityCashApplied||0):''],
  ['已知正现金',ACCOUNT?fmt(ACCOUNT.cashTotal):'—',''],
  ['待结算',ACCOUNT?fmt(ACCOUNT.pending):'—',ACCOUNT?cls(ACCOUNT.pending):''],
  ['期权毛敞口',(S.optMarkGross?fmt(S.optMarkGross)+' <span class="note">≈权益 '+S.optPctEquity+'%</span>':'—'),''],
@@ -4276,35 +5055,118 @@ const kpiLedger=[
  ['累计入金',fmt(S.lifeDeposits||S.deposits),''],
  ['股息',fmt(S.dividends||0),''],
 ];
-document.getElementById('kpis').innerHTML=
- kpis.map(k=>`<div class="kpi"><div class="l">${k[0]}</div><div class="v ${k[2]}">${k[1]}</div></div>`).join('')+
- `<div class="kpi-ledger" aria-label="账目明细">${kpiLedger.map(k=>`<span class="kl"><span class="kl-l">${k[0]}</span><span class="kl-v ${k[2]}">${k[1]}</span></span>`).join('')}</div>`;
+const equityLeaders=DATA.stocks.filter(s=>s.held&&s.value>0).sort((a,b)=>b.value-a.value).slice(0,4);
+const leaderWeight=S.marketValue>0?equityLeaders.reduce((sum,s)=>sum+s.value,0)/S.marketValue*100:0;
+const weightCeiling=equityLeaders.length&&S.marketValue>0?Math.max(5,5*Math.ceil(equityLeaders[0].value/S.marketValue*20)):100;
+const exposureRows=equityLeaders.map(s=>{
+ const weight=S.marketValue>0?100*s.value/S.marketValue:0;
+ return `<button type="button" class="weight-row" data-sym="${esc(s.sym)}" onclick="stockGo(this.dataset.sym)">
+ <b>${esc(s.sym)}</b><span class="weight-track"><i style="width:${Math.min(100,weight*100/weightCeiling)}%"></i></span><span>${weight.toFixed(1)}%</span></button>`;
+}).join('');
+document.getElementById('kpis').innerHTML=`<div class="snapshot-account">
+ <div class="snapshot-meta"><span>账户快照</span><time>${esc((ACCOUNT&&ACCOUNT.asOf)||S.priceAsOf||D1)}</time></div>
+ <div class="balance-label">${balanceLabel}</div><div class="balance">${fmt(balance)}</div>
+ <dl class="account-metrics"><div><dt>股票未实现盈亏</dt><dd class="${cls(S.unrealized)}">${fmt(S.unrealized)}</dd></div>
+ <div><dt>现金合计</dt><dd>${fmt(ACCOUNT&&ACCOUNT.cashTotal)}</dd></div>
+ <div><dt>期权净市值</dt><dd>${fmt(ACCOUNT&&ACCOUNT.optMarkNet)}</dd></div></dl></div>
+ <details id="top-holdings" class="snapshot-exposure" open><summary class="exposure-head"><strong>主要持仓</strong><span>前 ${equityLeaders.length} 只占股票市值 ${leaderWeight.toFixed(1)}%</span></summary>
+ <div class="exposure-axis">占股票市值 · 刻度 0–${weightCeiling}%</div>
+ ${exposureRows||'<p class="note">暂无持仓</p>'}<button type="button" class="text-action" onclick="ovGo('struct')">查看组合结构 →</button></details>
+ <details class="snapshot-ledger"><summary>账目与收益明细</summary><div class="ledger-grid">${kpiLedger.map(k=>`<div><span>${k[0]}</span><b class="${k[2]}">${k[1]}</b></div>`).join('')}</div><div class="ledger-source">${snapshotSource}</div></details>`;
+
+const phoneLayout=matchMedia('(max-width:560px)');
+function sizeExposurePanel(){document.getElementById('top-holdings').open=!phoneLayout.matches;}
+sizeExposurePanel();
+phoneLayout.addEventListener('change',sizeExposurePanel);
 
 let filter='held', sortKey='value', q='', sel='__OV__';
 const stocks=DATA.stocks;
 const DEFAULT_SEG={ov:'score',stk:'price'};
-const VALID_SEG={ov:['score','decide','fin','aisemi','aics','aiwatch','memflow','qt','mass','nw','cmp','mom','pfib','sig','risk','struct','beh','journal','rebal'], stk:['price','fin','tx','fib','journal']};   // allowlist: keeps invalid #/stock/NVDA/banana from silently overwriting localStorage and lets us reject typo-URLs
-const SEG_LABEL={score:'决策一览', decide:'决策分析', fin:'财务状态', aisemi:'AI半导体', aics:'AICS产业链', aiwatch:'AI观察池', memflow:'存储资金流', qt:'QQQ/TQQQ', mass:'重心边界', nw:'净值·账户', cmp:'指数对比', mom:'动量策略', pfib:'技术·节奏', sig:'持仓信号', risk:'波动贡献', struct:'结构', beh:'行为决策', rebal:'再平衡计划', price:'价格 · 操作', tx:'交易明细', fib:'斐波那契'};
+const SEG_LABEL={score:'决策一览', decide:'决策分析', fin:'财务状态', valuation:'估值区间', aisemi:'AI半导体', aics:'AICS产业链', deepdive:'公司深研', aiwatch:'AI观察池', memflow:'存储杠杆·资金流', qt:'QQQ/TQQQ', mass:'重心边界', nw:'净值·账户', cmp:'指数对比', mom:'动量策略', pfib:'技术·节奏', sig:'持仓信号', risk:'波动贡献', struct:'结构', beh:'行为决策', rebal:'再平衡计划', price:'价格 · 操作', tx:'交易明细', fib:'斐波那契'};
 function segLabel(seg,ctx){if(seg==='journal')return ctx==='stk'?'日志':'交易日志'; return SEG_LABEL[seg]||seg||'';}
 // Two-level portfolio nav: 5 themed workspaces (level 1) over the seg sub-rail (level 2).
 // Routing is untouched — hash stays #/portfolio/<seg>; the workspace is derived FROM the seg.
 const WS_MAP=[
  {id:'today', label:'今日决策', segs:['score','decide','qt','mass']},
- {id:'ai',    label:'研究·AI',  segs:['fin','aisemi','aics','aiwatch','memflow']},
+ {id:'ai',    label:'研究·AI',  segs:['fin','valuation','aisemi','aics','deepdive','aiwatch','memflow']},
  {id:'perf',  label:'净值·表现', segs:['nw','cmp','mom','pfib','sig']},
  {id:'risk',  label:'风险·结构', segs:['risk','struct']},
  {id:'plan',  label:'行为·计划', segs:['beh','journal','rebal']},
 ];
+const VALID_SEG={ov:WS_MAP.flatMap(w=>w.segs),stk:['price','fin','tx','fib','journal']};
+const TOOL_SOURCES={decide:['decision'],fin:['financialStatus'],valuation:['portfolioValuation'],aisemi:['aiSemiQuant'],aics:['aics'],deepdive:['companyDeepDives'],aiwatch:['aiWatchlist'],memflow:['memoryFlow','memoryLeverage'],mass:['marketMass'],mom:['momentumTop3'],pfib:['closeVsIntraday']};
+const toolKeywords={score:'overview alerts portfolio 交易前复核 行为 回看 macro micro replay',decide:'decision candidates',fin:'financial fundamentals earnings',valuation:'valuation price targets',aisemi:'semiconductors',aics:'supply chain',deepdive:'company research',aiwatch:'watchlist',memflow:'memory flow leverage korea',qt:'options trading qqq tqqq',mass:'market mass boundaries',nw:'account value cash options spreads activity',cmp:'benchmark returns',mom:'momentum',pfib:'technical close intraday',sig:'signals',risk:'risk volatility',struct:'allocation concentration exposure',beh:'behavior',journal:'journal diary',rebal:'rebalance'};
+const toolDescriptions=new Map(Array.from(document.getElementById('portfolio-tabs').content.querySelectorAll('button'),b=>[b.dataset.seg,b.title]));
+const finder=document.getElementById('finder'),finderQuery=document.getElementById('finder-query'),finderResults=document.getElementById('finder-results');
+function finderSource(seg){
+ const keys=TOOL_SOURCES[seg];
+ if(!keys)return '';
+ const sources=FRESH.artifacts.filter(a=>keys.includes(a.artifact));
+ if(!sources.length)return '';
+ const review=sources.some(a=>a.status!=='fresh');
+ const dates=[...new Set(sources.map(a=>a.asOf).filter(Boolean))].sort();
+ return `<span class="research-asof ${review?'review':''}">${esc(dates.join(' / ')||'日期未知')}${review?' · 待复核':''}</span>`;
+}
+function renderFinder(){
+ const term=finderQuery.value.trim().toLowerCase();
+ const matches=(...words)=>words.join(' ').toLowerCase().includes(term);
+ const groups=[];
+ let count=0;
+ function group(label,rows){
+  if(!rows.length)return;
+  count+=rows.length;
+  groups.push(`<section><h3>${esc(label)}</h3><div class="finder-grid">${rows.join('')}</div></section>`);
+ }
+ for(const w of WS_MAP){
+  const rows=w.segs.filter(seg=>matches(w.label,seg,segLabel(seg,'ov'),toolKeywords[seg],toolDescriptions.get(seg))).map(seg=>
+   `<button type="button" data-tool="${seg}"><b>${esc(segLabel(seg,'ov'))}</b><small>${esc(toolDescriptions.get(seg))}</small>${finderSource(seg)}</button>`);
+  group(w.label,rows);
+ }
+ if(term){
+  const rows=stocks.filter(s=>matches(s.sym,s.name)).map(s=>`<button type="button" data-sym="${esc(s.sym)}"><b>${esc(s.sym)} · ${s.held?'持有中':'已清仓'}</b><small>${esc(s.name)}</small></button>`);
+  group('持仓与交易记录',rows);
+ }
+ document.getElementById('finder-count').textContent=term?(count?`${count} 个结果`:'没有匹配结果，请试试其他关键词'):`${count} 个分析工具`;
+ finderResults.innerHTML=groups.join('');
+ finderResults.scrollTop=0;
+}
+function openFinder(){
+ finderQuery.value='';
+ renderFinder();
+ finder.showModal();
+ finderQuery.focus();
+}
+document.getElementById('finder-shortcut').textContent=/Mac/i.test(navigator.platform)?'⌘ K':'Ctrl K';
+document.getElementById('open-finder').onclick=openFinder;
+finderQuery.oninput=renderFinder;
+finderQuery.onkeydown=e=>{
+ if(e.isComposing)return;
+ const first=finderResults.querySelector('button');
+ if(first&&e.key==='Enter'){e.preventDefault();first.click();}
+ if(first&&e.key==='ArrowDown'){e.preventDefault();first.focus();}
+};
+finderResults.onclick=e=>{
+ const b=e.target.closest('button');
+ if(!b)return;
+ finder.close();
+ if(b.dataset.tool)ovGo(b.dataset.tool,{scroll:false});else stockGo(b.dataset.sym,null,{scroll:false});
+ const tab=document.querySelector('#right .seg-rail button.on');
+ if(tab){tab.focus({preventScroll:true});tab.scrollIntoView({block:'nearest',behavior:'instant'});}
+};
+finder.onclick=e=>{
+ if(e.target!==finder)return;
+ const r=finder.getBoundingClientRect();
+ if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)finder.close();
+};
 function wsFor(seg){for(const w of WS_MAP)if(w.segs.indexOf(seg)>=0)return w; return WS_MAP[0];}
 function rememberWsSeg(seg){try{localStorage.setItem('ptrak.wsseg.'+wsFor(seg).id,seg);}catch(e){}}
 function wsLastSeg(w){try{const s=localStorage.getItem('ptrak.wsseg.'+w.id);if(s&&w.segs.indexOf(s)>=0)return s;}catch(e){} return w.segs[0];}
-function wsGo(id){const w=WS_MAP.filter(x=>x.id===id)[0]||WS_MAP[0]; if(sel==='__OV__'&&wsFor(activeSeg()).id===w.id)return; ovGo(wsLastSeg(w),{replace:true});}   // replace: workspace switches are view-state like tab clicks (back walks stock-to-stock, not workspace-to-workspace); same-workspace click short-circuits the full re-render
+function wsGo(id){const w=WS_MAP.filter(x=>x.id===id)[0]||WS_MAP[0]; if(sel==='__OV__'&&wsFor(activeSeg()).id===w.id)return; ovGo(wsLastSeg(w),{replace:true,scroll:false});}   // replace: workspace switches are view-state like tab clicks (back walks stock-to-stock, not workspace-to-workspace); same-workspace click short-circuits the full re-render
 // visual sync of the two-level nav: highlight the workspace owning `seg`, show only its sub-rail segs
 function syncWs(seg){
  const r=document.getElementById('right');if(!r)return;
- const bar=r.querySelector('.ws-rail');if(!bar)return;
  const w=wsFor(seg);
- bar.querySelectorAll('button[data-ws]').forEach(b=>{const on=b.dataset.ws===w.id;b.classList.toggle('on',on);b.setAttribute('aria-selected',on?'true':'false');b.tabIndex=on?0:-1;});
+ r.querySelector('#workspace').value=w.id;
  r.querySelectorAll('.seg-rail button[data-seg]').forEach(b=>{b.hidden=w.segs.indexOf(b.dataset.seg)<0;b.tabIndex=(!b.hidden&&b.dataset.seg===seg)?0:-1;});
 }
 let routeApplying=false;
@@ -4400,26 +5262,36 @@ function activateSeg(seg,opts){
  let b=r.querySelector('.seg-rail [data-seg="'+seg+'"]')||r.querySelector('.seg-rail button');
  if(!b)return null;
  const chosen=b.dataset.seg;
- // overview panels are lazy-rendered — if the user clicks before idle-prefetch fills this panel, render it now
- if(sel==='__OV__'&&typeof ensureOvPanel==='function')ensureOvPanel(chosen);
+ document.body.dataset.tool=chosen;
+ if(sel==='__OV__')ensureOvPanel(chosen);else ensureStockPanel(chosen);
  r.querySelectorAll('.seg-rail button').forEach(x=>{const on=x===b;x.classList.toggle('on',on);x.setAttribute('aria-selected',on?'true':'false');x.tabIndex=on?0:-1;});
- if(sel==='__OV__'){try{syncWs(chosen);}catch(e){}}   // level-1 workspace bar follows the active seg (deep links auto-activate the owning workspace)
+ if(sel==='__OV__')syncWs(chosen);
  r.querySelectorAll('.seg').forEach(p=>{const was=p.hidden;p.hidden=p.dataset.seg!==chosen;if(was&&!p.hidden)p.classList.add('segin');});   // .segin arms the panel-entry settle (CSS, motion block); display none→block restarts it per entry
  if(!routeApplying){rememberSeg(sel==='__OV__'?'ov':'stk',chosen);if(sel==='__OV__')rememberWsSeg(chosen);}   // don't overwrite user's last-chosen tab during back/forward replay
- updateCtx();
+ showToolSource(chosen);updateCtx();
  if(!routeApplying)_updateDocTitleAndSR(sel,chosen);   // tab click should refresh window/tab title + SR-announce — applyRoute already covers route-driven changes
  if(!routeApplying){try{_tmLog({type:'tab',sym:sel,seg:chosen});}catch(e){}}
  if(!(opts&&opts.push===false)&&!routeApplying)writeRoute(sel,chosen,true);   // tab clicks are view-state, not pages: replaceState so back walks stock-to-stock
- try{b.scrollIntoView({block:'nearest',inline:'nearest'});const wb=r.querySelector('.ws-rail button.on');if(wb)wb.scrollIntoView({block:'nearest',inline:'nearest'});}catch(e){}
+ const rail=b.parentElement;
+ if(rail.scrollWidth>rail.clientWidth){
+  const box=b.getBoundingClientRect(),edges=rail.getBoundingClientRect();
+  rail.scrollLeft+=Math.min(0,box.left-edges.left)+Math.max(0,box.right-edges.right);
+ }
  return chosen;
 }
 function applyRoute(route,opts){
  const r=cleanRoute(route||{sym:'__OV__'});
  routeApplying=true;
+ const sameView=sel===r.sym&&document.querySelector('#right .seg-rail');
  sel=r.sym;
- renderList();
+ if(!sameView)renderList(r.seg);
+ else if(opts&&opts.fromHistory)renderHoldingsList();
  activateSeg(r.seg,{push:false});
  routeApplying=false;
+ if(!(opts&&opts.fromHistory)){
+  rememberSeg(ctxFor(sel),r.seg);
+  if(sel==='__OV__')rememberWsSeg(r.seg);
+ }
  rememberStock(sel);
  if(opts&&opts.replace)writeRoute(sel,activeSeg(),true);
  _updateDocTitleAndSR(r.sym,r.seg);   // route change: update browser-history title + SR announcement (shared helper, also used by activateSeg)
@@ -4448,12 +5320,6 @@ function adjacentStock(dir){
  if(i<0)i=dir>0?-1:0;
  const n=a[(i+dir+a.length)%a.length];
  if(n)stockGo(n.sym,sel==='__OV__'?DEFAULT_SEG.stk:activeSeg(),{replace:true,scroll:false,src:'sib'});   // sibling-paging: don't pollute history or scroll-snap
-}
-function viewBarOverview(){
- const rec=recentStocks().slice(0,5);
- // chips from overview = jumping IN to a stock — pushState (new history entry) is correct
- const chips=rec.map(sym=>`<button class="microbtn recent-chip" data-sym="${esc(sym)}" onclick="stockGo(this.dataset.sym)" aria-label="查看 ${esc(sym)}">${esc(sym)}</button>`).join('');
- return `<div class="viewbar"><div class="trail"><span class="here">组合总览</span></div>${chips?`<div class="view-actions"><span class="note">最近查看</span>${chips}</div>`:''}</div>`;
 }
 function viewBarStock(s){
  const rec=recentStocks().filter(x=>x!==s.sym).slice(0,4);
@@ -4484,29 +5350,26 @@ function renderHoldingsList(){   // left-list-only rebuild — used by search/so
   const main=s.held?s.unreal:s.realized, lbl=s.held?'未实现':'已实现';
   const fn=s.fib&&s.fib.now, dot=fn?`<span role="img" aria-label="${FIBLBL[fn.state]||'趋势状态'}" title="${FIBLBL[fn.state]||'趋势状态'}" style="color:var(--mut)">●</span> `:'';
   const zap=fn&&fn.res?`<span role="img" aria-label="${fn.res==='bull'?'多头共振':'空头共振'}" title="${fn.res==='bull'?'多头共振':'空头共振'}" style="color:var(--mut)">⚡</span>`:'';
-  const momtxt=fn?` · 动能<span style="color:var(--txt)">${fn.mom>0?'+':''}${fn.mom}</span>`:'';
   // surface today's % move on held names so the trader's morning question ('who moved overnight?') is answerable without sorting
   const showDay=(sortKey==='day'||s.held)&&s.dayChangePct!=null;
   const daytxt=showDay?` · 今日<span class="${cls(s.dayChangePct)}" style="font-weight:600">${s.dayChangePct>0?'+':''}${s.dayChangePct.toFixed(2)}%</span>`:'';
-  const fr=finFind(s.sym),fo=finOmitFind(s.sym);
-  const fintxt=fr?` · 财务<span style="color:${finScoreColor(fr.finalScore)};font-weight:600">${fr.finalScore??'—'}</span>`:(fo?` · 财务<span style="color:var(--faint)">N/A</span>`:'');
   return `<div class="row ${sel===s.sym?'sel':''}" data-s="${esc(s.sym)}" tabindex="0" role="button" aria-current="${sel===s.sym?'page':'false'}">
     <div><div class="sym">${dot}${esc(s.sym)} ${zap}${s.hasLegacy?'<span class="legacychip">含旧仓</span>':''}</div>
-    <div class="meta">${s.held?fmtN(s.shares)+' 股 @ '+fmt(s.avg):'已清仓 · '+s.numTrades+' 笔'}${momtxt}${daytxt}${fintxt}</div></div>
+    <div class="meta">${s.held?fmtN(s.shares)+' 股 @ '+fmt(s.avg):'已清仓 · '+s.numTrades+' 笔'}${daytxt}</div></div>
     <div class="pnl ${cls(main)}">${fmt(main)}<div class="meta">${lbl}</div></div></div>`;}).join('')||`<div class="note" style="padding:16px">没有匹配「${esc(q)}」的标的 · 试试清空搜索，或切到上方 持有 / 已清仓 / 全部</div>`);
- document.querySelectorAll('.row').forEach(r=>{r.onclick=()=>{const sym=r.dataset.s;if(sym===sel)return;if(sym==='__OV__')ovGo();else stockGo(sym);};r.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();r.click();}};});
+ listEl.querySelectorAll('.row').forEach(r=>{r.onclick=()=>{const sym=r.dataset.s;if(sym===sel)return;if(sym==='__OV__')ovGo();else stockGo(sym);};r.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();r.click();}};});
  listEl.scrollTop=_ls;
  if(sel!=='__OV__'&&!window.__ptrakRestoringScroll){const sr=listEl.querySelector('.row[data-s="'+sel+'"]');if(sr&&sr.scrollIntoView)sr.scrollIntoView({block:'nearest'});}
 }
-function renderList(){   // full re-render (left list + right detail) — used only by applyRoute / sel changes
+function renderList(seg){   // full re-render (left list + right detail) — used only by applyRoute / sel changes
  renderHoldingsList();
- renderDetail();
+ renderDetail(seg);
 }
 /* ===== interactive charts: registry + one delegated crosshair controller ===== */
 var CHARTREG={},CHARTID=0;
-// arm the hero draw-in: set --len so the CSS dasharray trick (MOTION block) has the real path length.
-// getTotalLength reads the points attribute, so it works on hidden panels too.
-function armDraw(root){(root||document).querySelectorAll('.draw,.draw2').forEach(p=>{try{p.style.setProperty('--len',Math.ceil(p.getTotalLength()));p.addEventListener('animationend',()=>p.classList.add('drawn'),{once:true});}catch(e){}});}   // .drawn gates replay: theater on first reveal, instant on every re-glance
+function releaseCharts(root){
+ root.querySelectorAll('svg.xh[id]').forEach(svg=>{delete CHARTREG[svg.id];});
+}
 /* ===== shared palette + axis kit (all five SVG builders read these) ===== */
 // chart-code palette — token-backed entries DERIVE from :root at boot (one edit moves every surface);
 // the chart-only grey ramp lives here and is linted by scripts/_audit_shots.py against drift
@@ -4796,7 +5659,7 @@ function counterfactualCard(){
  </div>`;
 }
 function wireCounterfactual(){const host=document.getElementById('cfcard');if(!host)return;try{fixThScope(host);}catch(e){}
- const pick=id=>{cfSel=id;host.outerHTML=counterfactualCard();wireCounterfactual();armDraw(document.getElementById('cfcard'));};
+ const pick=id=>{cfSel=id;releaseCharts(host);host.outerHTML=counterfactualCard();wireCounterfactual();};
  host.querySelectorAll('[data-cf],[data-cfrow]').forEach(el=>{el.onclick=()=>pick(el.dataset.cf||el.dataset.cfrow);el.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();el.click();}};});
 }
 function rebalDriftMap(){
@@ -4864,6 +5727,7 @@ function contributionCard(){
 function buildAlertModel(){
  const levelRank={critical:3,warn:2,info:1},items=new Map();
  const put=(x)=>{x=Object.assign({level:'warn',sym:null,seg:'score',detail:''},x);if(VALID_SEG.ov.indexOf(x.seg)<0)x.seg='score';x.score=(levelRank[x.level]||1)*100+(x.weight||0);const old=items.get(x.key);if(!old||x.score>old.score)items.set(x.key,x);};
+ const artifactSeg=x=>x.segment||Object.keys(TOOL_SOURCES).find(seg=>TOOL_SOURCES[seg].includes(x.artifact))||'nw';
  const held=stocks.filter(s=>s.held),bias=(DATA.behavior&&DATA.behavior.biasBySym)||{},rc={};
  ((DATA.risk&&DATA.risk.contrib)||[]).forEach(x=>rc[x.sym]=x);
  let drift={map:{},band:5};try{drift=rebalDriftMap();}catch(e){}
@@ -4882,15 +5746,18 @@ function buildAlertModel(){
  if(FRESH.aAge!=null&&FRESH.aAge>1)put({key:'data:account',type:'freshness',level:FRESH.aAge>5?'critical':'warn',weight:28,label:'账户快照过期',detail:`${FRESH.aAge} 个交易日前`,seg:'nw'});
  if(FRESH.gHours!=null&&FRESH.gHours>36)put({key:'data:generated',type:'freshness',level:FRESH.gHours>96?'critical':'warn',weight:20,label:'仪表板需重新生成',detail:`${Math.floor(FRESH.gHours)} 小时前生成`,seg:'nw'});
  (S.missingPriceSymbols||[]).forEach(sym=>put({key:'data:missing-price:'+sym,type:'data_quality',sym:findStock(sym)?sym:null,level:'critical',weight:25,label:`${sym} 缺少价格`,detail:'估值与相关指标不完整',seg:'nw'}));
- FRESH.badArtifacts.forEach(x=>put({key:'artifact:'+x.artifact,type:'artifact',level:'critical',weight:25,label:`${x.artifact} 无效`,detail:x.reason||x.status||'',seg:x.segment||'nw'}));
- FRESH.watchArtifacts.forEach(x=>put({key:'artifact:'+x.artifact,type:'artifact',level:'warn',weight:15,label:`${x.artifact} 待复核`,detail:x.reason||x.status||'',seg:x.segment||'nw'}));
+ FRESH.badArtifacts.forEach(x=>put({key:'artifact:'+x.artifact,type:'artifact',level:'critical',weight:25,label:`${x.artifact} 无效`,detail:x.reason||x.status||'',seg:artifactSeg(x)}));
+ FRESH.watchArtifacts.forEach(x=>put({key:'artifact:'+x.artifact,type:'artifact',level:'warn',weight:15,label:`${x.artifact} 待复核`,detail:x.reason||x.status||'',seg:artifactSeg(x)}));
  const tq=S.twrQuality||{},mq=S.mwrQuality||{},rq=S.realizedPnlQuality||{};
  if(tq.status&&tq.status!=='complete')put({key:'quality:twr',type:'data_quality',level:'warn',weight:22,label:`TWR 质量：${tq.status}`,detail:`${tq.usableSessions||0}/${tq.axisSessions||0} 可用交易日；缺失 ${(tq.missingSymbols||[]).join('、')||'—'}`,seg:'nw'});
  if(mq.status&&mq.status!=='complete')put({key:'quality:mwr',type:'data_quality',level:'warn',weight:20,label:`MWR 质量：${mq.status}`,detail:`dated flows ${mq.datedCashEventCount||0} · fallback ${fmt(mq.fallbackAggregateCash||0)} · aligned ${mq.alignedWithTWR===true?'是':'否'}`,seg:'nw'});
  if(rq.confidence&&rq.confidence!=='high'&&rq.confidence!=='not-applicable')put({key:'quality:realized',type:'data_quality',level:rq.confidence==='low'?'warn':'info',weight:18,label:`已实现 P&L 置信度 ${rq.confidence}`,detail:rq.method||'平均成本重建，非券商税务 lot 口径',seg:'nw'});
  stocks.filter(x=>x.realizedConfidence==='low').forEach(x=>put({key:'quality:realized:'+x.sym,type:'data_quality',sym:x.sym,stockSeg:'tx',level:'warn',weight:16,label:`${x.sym} 已实现 P&L 低置信`,detail:(x.realizedWarnings||[]).join('；')||x.realizedBasisScope||''}));
  const A=ACCOUNT,R=A&&A.optionRisk,rs=R&&R.summary||{};
- if((rs.marginShortPutContracts||0)>0)put({key:'option:margin-short-put',type:'option_margin',level:'critical',weight:45,label:`${fmtN(rs.marginShortPutContracts,0)} 张非现金担保 short put`,detail:`潜在指派 ${fmt(rs.shortPutAssignmentValue||0)}；已知正现金 ${fmt(A.cashTotal)}`,seg:'nw'});
+ const ua=A&&A.unsettledActivity;
+ if(ua&&ua.appliedCash)put({key:'account:unsettled-estimate',type:'cash_estimate',level:'warn',weight:24,label:`调整后全账户估值含 ${fmt(ua.appliedCash)} 未结算现金估计`,detail:ua.warning||ua.provenance||'由交割日期与账户百分比舍入反推',seg:'nw'});
+ else if(ua&&ua.candidateCash)put({key:'account:unsettled-review',type:'cash_estimate',level:'warn',weight:20,label:`未结算现金候选 ${fmt(ua.candidateCash)} 未计入`,detail:ua.warning||'等待券商 Pending activity 或百分比证据确认',seg:'nw'});
+ if((rs.marginShortPutContracts||0)>0)put({key:'option:margin-short-put',type:'option_margin',level:'critical',weight:45,label:`${fmtN(rs.marginShortPutContracts,0)} 张超出已知现金覆盖的 short put`,detail:`全部 short put 潜在指派 ${fmt(rs.shortPutAssignmentValue||0)}；已知正现金 ${fmt(A.cashTotal)}，且未扣待结算`,seg:'nw'});
  if((rs.uncoveredCallContracts||0)>0)put({key:'option:uncovered-call',type:'option_margin',level:'critical',weight:50,label:`${fmtN(rs.uncoveredCallContracts,0)} 张未覆盖 short call`,detail:'最大风险未定义，需实时购买力/Greeks',seg:'nw'});
  if(A&&A.optMarkGross>0&&A.optPctEquity>25)put({key:'option:gross',type:'option_exposure',level:'warn',weight:Math.min(35,A.optPctEquity/2),label:`期权毛市值 ≈ 股票权益 ${A.optPctEquity}%`,detail:`毛额 ${fmt(A.optMarkGross)}，不是 Delta/名义敞口`,seg:'nw'});
  if(A&&A.optLegs&&A.optLegs.length)put({key:'account:margin-unknown',type:'margin_unknown',level:'warn',weight:18,label:'保证金借记/购买力未知',detail:'导出不含 margin debit 或 buying power，已知现金不等于可动用现金',seg:'nw'});
@@ -4908,20 +5775,81 @@ function buildAlertModel(){
  const bySym={};sorted.forEach(x=>{if(x.sym)(bySym[x.sym]||(bySym[x.sym]=[])).push(x);});
  return {items:sorted,actionable:sorted.filter(x=>x.level!=='info'),info:sorted.filter(x=>x.level==='info'),bySym};
 }
+const replayMarkets={up:'上行',flat:'横盘',down:'下行'};
+const replayStrength={leading:'跑赢',inline:'同步',lagging:'跑输'};
+const replaySide={BUY:'买入',SELL:'卖出'};
+let replaySelection={symbol:'',side:'BUY'};
+function reviewHolding(symbol){
+ replaySelection={symbol,side:replaySelection.side};ovGo('score');
+}
+function replayMatch(model,side,context){
+ return context&&(model.patterns||[]).find(p=>p.side===side&&p.market===context.market&&p.relative===context.relative);
+}
+function replayLessons(model,pattern){
+ if(!pattern)return '<p class="note">没有相同市场、相对走势和交易方向的历史记录。</p>';
+ const examples=pattern.examples.map(e=>`<tr><td>${esc(e.date)}</td><th scope="row">${esc(e.symbol)}</th><td>${e.excess==null?'暂无完整价格':ppf(e.excess)}</td></tr>`).join('');
+ return `<p class="note">${pattern.count} 次同类决定分布在 ${pattern.dates} 个日期。已完成观察 ${pattern.evaluatedDates} 个日期。</p><div class="scroll"><table><thead><tr><th>交易日</th><th>标的</th><th>随后 5 日相对 SPY</th></tr></thead><tbody>${examples}</tbody></table></div>`;
+}
+function replayMethod(model){
+ const n=model.counts;
+ return `<p class="note">历史分类只使用交易日前已收盘的价格。SPY 近 20 个交易日涨跌达到 ±2% 算上行或下行，标的近 5 日相对 SPY 相差至少 3 个百分点算跑赢或跑输。随后表现从交易日收盘算起，买入和卖出均展示标的自身的相对涨跌。相同日期先取中位数，再按日期取中位数。至少三个已观察日期才显示结果。窗口可能重叠。</p><p class="note">${n.decisions} 个标的交易日中，${n.classified} 个有完整交易前情境，${n.matured} 个已取得随后价格。双向成交 ${n.twoSided}，缺交易前价格 ${n.missingContext}，待到期 ${n.waiting}，缺到期价格 ${n.missingExit}。范围为自主股票与 ETF 交易，SPY 为对照。</p>`;
+}
+function replayChange(control){
+ const card=control.closest('.decision-replay');
+ replaySelection={symbol:card.querySelector('[data-field="symbol"]').value,side:card.querySelector('[data-field="side"]').value};
+ const body=card.querySelector('.replay-body');
+ body.innerHTML=replayBody(DATA.behavior.decisionReplay,replaySelection.symbol,replaySelection.side);
+}
+function replayBody(model,symbol,side){
+ const c=model.current[symbol],match=replayMatch(model,side,c),fin=DATA.financialStatus;
+ const f=fin&&DATA.artifactHealth?.financialStatus?.status==='fresh'&&!FRESH.badArtifacts?.some(a=>a.artifact==='financialStatus')&&(fin.scores||[]).find(row=>row.ticker===symbol);
+ const margin=f?.metrics?.operatingMarginTTM,stock=findStock(symbol);
+ const micro=Number.isFinite(margin)&&!(f.staleSourceCaches||[]).length&&stock?.assetClass==='个股'
+  ?`营业利润率（TTM）${pct(margin*100)} · 财务资料截至 ${esc(fin.asOfDate||'—')}`:'';
+ const entry=journalEntry(symbol)||{},recorded=entry.planStop!=null&&entry.planStop!==''?`日志中的失效价 ${esc(entry.planStop)}`:'';
+ const lesson=match?.medianExcess!=null?ppf(match.medianExcess):(c?'样本不足':'暂无可比情境');
+ const isFund=stock&&['宽基指数ETF','主题ETF','杠杆','商品','目标日期基金','基金','ETF'].includes(stock.assetClass);
+ const question=!c?'当前缺少同日收盘价。先核对行情，再记录判断。':isFund?(side==='SELL'?'减仓后，你希望减少哪一类敞口？其他持仓还承担多少相同风险？':'增加这只基金后，已有持仓里有多少相同的行业或指数敞口？'):side==='SELL'?'如果没有这笔持仓，今天哪项证据会改变你对它的估值？':c.relative==='leading'?'如果接下来股价不再跑赢大盘，哪项经营证据仍支持买入？':c.relative==='lagging'?'哪项经营证据支持加仓？什么变化会让这次判断失效？':'这次买入依赖大盘上涨，还是公司自身的经营变化？';
+ return `<div class="replay-grid"><section><h3>市场环境</h3><strong>${c?esc(replayMarkets[c.market]):'缺少行情'}</strong><p>SPY · 近 20 日 ${c?pct(c.market20):'—'}</p></section><section><h3>${esc(symbol)} 相对走势</h3><strong>${c?ppf(c.excess5):'—'}</strong><p>近 5 日 · 标的 ${c?pct(c.stock5):'—'} / SPY ${c?pct(c.market5):'—'}</p>${micro?`<p>${micro}</p>`:(isFund?`<p>敞口类型 · ${esc(stock.assetClass)}</p>`:'')}</section><section><h3>你在同类情境${esc(replaySide[side])}后</h3><strong>${lesson}</strong><p>${match?.evaluatedDates??0} 个已观察日期 · 随后 5 日相对 SPY 中位数</p></section></div>
+ <div class="replay-question"><div><strong>下决定前</strong><p>${esc(question)}</p>${recorded?`<small>${recorded}</small>`:''}</div><button type="button" class="text-action" data-symbol="${esc(symbol)}" onclick="stockGo(this.dataset.symbol,'journal')">${entry.updatedAt?'查看交易计划':'写下交易计划'} →</button></div>
+ <details class="replay-detail"><summary>历史交易与计算口径</summary>${replayLessons(model,match)}${replayMethod(model)}</details>`;
+}
+function decisionReplayCard(){
+ const model=DATA.behavior?.decisionReplay;
+ if(!model)return '<section class="card"><h2 class="t">交易前复核</h2><p class="note">重新生成仪表盘后，这里会显示历史交易的市场情境。</p></section>';
+ const held=stocks.filter(s=>s.held&&s.sym!==model.benchmark).sort((a,b)=>(b.value||0)-(a.value||0));
+ if(!held.length)return '';
+ if(!held.some(s=>s.sym===replaySelection.symbol))replaySelection.symbol=(held.find(s=>model.current[s.sym])||held[0]).sym;
+ const {symbol,side}=replaySelection;
+ return `<section class="card decision-replay"><div class="replay-head"><div><h2 class="t">交易前复核</h2><span class="note">价格截点 ${esc(model.asOf)}</span></div><div class="replay-controls"><label>标的<select data-field="symbol" onchange="replayChange(this)">${held.map(s=>`<option value="${esc(s.sym)}"${s.sym===symbol?' selected':''}>${esc(s.sym)}</option>`).join('')}</select></label><label>拟做动作<select data-field="side" onchange="replayChange(this)"><option value="BUY"${side==='BUY'?' selected':''}>买入</option><option value="SELL"${side==='SELL'?' selected':''}>卖出</option></select></label></div></div><div class="replay-body" aria-live="polite">${replayBody(model,symbol,side)}</div></section>`;
+}
+function recurringDecisionCard(){
+ const model=DATA.behavior?.decisionReplay,pattern=model?.patterns?.[0];
+ if(!pattern)return '';
+ return `<section class="card"><div class="dh"><h2 class="t">最常重复的决定</h2><button class="text-action" type="button" onclick="ovGo('score')">交易前复核 →</button></div><p>市场${esc(replayMarkets[pattern.market])}、标的${esc(replayStrength[pattern.relative])}大盘时${esc(replaySide[pattern.side])}。</p>${replayLessons(model,pattern)}<details class="replay-detail"><summary>样本范围</summary>${replayMethod(model)}</details></section>`;
+}
+
+function holdingsDisclosure(){
+ const count=stocks.filter(s=>s.held).length;
+ return `<details class="card foldcard ref" ontoggle="if(this.open&&!this.lastElementChild.hasChildNodes()){this.lastElementChild.innerHTML=scorecardCard();fixThScope(this);}"><summary><h2 class="t">全部持仓指标</h2><span class="fold-chip">${count} 只持仓</span></summary><div></div></details>`;
+}
 function scorecardCard(){
  const mv=S.marketValue||1;
  const bias=(DATA.behavior&&DATA.behavior.biasBySym)||{};
  const rc={};((DATA.risk&&DATA.risk.contrib)||[]).forEach(c=>rc[c.sym]=c);
  const dm=rebalDriftMap();
  const BL={concentration:'集中',disposition:'浮亏持有',sunkcost:'越跌越买',recency:'追涨',anchoring:'回本卖'};
- const held=stocks.filter(x=>x.held&&x.fib&&x.fib.now);
- if(!held.length)return'<div class="card"><div class="dh"><h2 class="t">决策一览</h2></div><div class="note">暂无可汇总的持仓信号：每只持仓需 ≥21 个交易日的价格样本才能计算技术姿态。新加入的持仓会在样本积累后出现于此。本表为客观汇总，非投资建议。</div></div>';
+ const held=stocks.filter(x=>x.held);
+ if(!held.length)return '<div class="card"><h2>决策一览</h2><p class="note">账户快照中没有股票持仓。</p></div>';
  const ALERTS=buildAlertModel();
  const data=held.map(x=>{
-   const w=x.value/mv*100,n=x.fib.now,sig=(x.fib.signals||[]).slice(-1)[0],c=rc[x.sym],bl=bias[x.sym]||[],d=dm.map[x.sym];
+   const w=x.value/mv*100,n=x.fib?.now||{},sig=(x.fib?.signals||[]).slice(-1)[0],c=rc[x.sym],bl=bias[x.sym]||[],d=dm.map[x.sym];
    const symAlerts=ALERTS.bySym[x.sym]||[],attn=symAlerts.length,attnScore=symAlerts.reduce((n,a)=>n+a.score,0);
    const sigTxt=sig?(sig.type==='golden'?`<span class="pos">金叉 ${esc(sig.date.slice(5))}</span>`:`<span class="neg">死叉 ${esc(sig.date.slice(5))}</span>`):'—';
-   const rsiCls=n.rsi>70?'neg':(n.rsi<30?'pos':'');
+   const stateColor=FIBCOL[n.state]||'var(--mut)',stateLabel=n.label||'样本不足';
+   const momentum=n.mom==null?'—':(n.mom>0?'+':'')+n.mom;
+   const gain=x.unrealPct==null?'—':(x.unrealPct>=0?'+':'')+x.unrealPct.toFixed(1)+'%';
+   const rsiCls=n.rsi>70?'neg':(n.rsi!=null&&n.rsi<30?'pos':'');
    let riskCell='<td class="cell-empty">—</td><td class="cell-empty">—</td>';
    if(c){const g=c.gap,gc=g>0?'#E5707A':(g<0?'#4FB286':'var(--mut)'),bw=Math.min(Math.abs(g),20)/20*50,left=g>=0?50:50-bw;
      // zero-width bar carries no signal: show a muted dash instead of an empty track
@@ -4935,22 +5863,22 @@ function scorecardCard(){
    // Mobile drops 7 columns, leaving 关注度 as the rightmost (often offscreen). Inline a small attention chip next to the ticker so the priority signal travels with the symbol.
    const attnInline=attn>0?` <span class="chip attn-inline" style="color:#E5707A;border-color:var(--chip-bd-red)" aria-label="关注度 ${attn}">${attn}🚩</span>`:'';
    const html=`<tr style="cursor:pointer" tabindex="0" data-sym="${esc(x.sym)}" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.click();}" onclick="stockGo(this.dataset.sym)">
-     <td class="l"><span style="color:${FIBCOL[n.state]}">●</span> ${esc(x.sym)}${attnInline}</td>
+     <td class="l"><span style="color:${stateColor}">●</span> ${esc(x.sym)}${attnInline}</td>
      <td>${fmt(x.value)} <span class="note">${w.toFixed(1)}%</span></td>
-     <td class="${cls(x.unrealPct)}">${x.unrealPct>=0?'+':''}${x.unrealPct.toFixed(1)}%</td>
-     <td style="color:${FIBCOL[n.state]}">${esc(n.label)}</td>
-     <td style="color:${momColor(n.mom)}">${n.mom>0?'+':''}${n.mom}</td>
-     <td class="${rsiCls}">${n.rsi}</td><td>${sigTxt}</td>${riskCell}
+     <td class="${cls(x.unrealPct)}">${gain}</td>
+     <td style="color:${stateColor}">${esc(stateLabel)}</td>
+     <td style="color:${momColor(n.mom)}">${momentum}</td>
+     <td class="${rsiCls}">${n.rsi??'—'}</td><td>${sigTxt}</td>${riskCell}
      <td class="l">${biasHtml}</td>${driftCell}<td>${attnBadge}</td></tr>`;
    // phone: same data as one stacked card — nothing scrolls off-screen, signals travel with the symbol
    const card=`<div class="smc" role="button" tabindex="0" data-sym="${esc(x.sym)}" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.click();}" onclick="stockGo(this.dataset.sym)">
-     <div class="smc-top"><span style="color:${FIBCOL[n.state]}">●</span> <b class="smc-sym">${esc(x.sym)}</b>${attn>0?`<span class="chip attn-inline" style="display:inline-block;color:#E5707A;border-color:var(--chip-bd-red)" aria-label="关注度 ${attn}">${attn}🚩</span>`:''}<span class="smc-state" style="color:${FIBCOL[n.state]}">${esc(n.label)}</span><span class="smc-pnl ${cls(x.unrealPct)}">${x.unrealPct>=0?'+':''}${x.unrealPct.toFixed(1)}%</span></div>
-     <div class="smc-mid"><span style="white-space:nowrap">${fmt(x.value)}</span> · <span style="white-space:nowrap">${w.toFixed(1)}% 仓位</span> · <span style="white-space:nowrap">动能 <span style="color:${momColor(n.mom)}">${n.mom>0?'+':''}${n.mom}</span></span> · <span style="white-space:nowrap">RSI <span class="${rsiCls}">${n.rsi}</span></span>${sig?` · <span style="white-space:nowrap">${sigTxt}</span>`:''}</div>
+     <div class="smc-top"><span style="color:${stateColor}">●</span> <b class="smc-sym">${esc(x.sym)}</b>${attn>0?`<span class="chip attn-inline" style="display:inline-block;color:#E5707A;border-color:var(--chip-bd-red)" aria-label="关注度 ${attn}">${attn}🚩</span>`:''}<span class="smc-state" style="color:${stateColor}">${esc(stateLabel)}</span><span class="smc-pnl ${cls(x.unrealPct)}">${gain}</span></div>
+     <div class="smc-mid"><span style="white-space:nowrap">${fmt(x.value)}</span> · <span style="white-space:nowrap">${w.toFixed(1)}% 仓位</span> <span class="smc-extra"> · <span style="white-space:nowrap">动能 <span style="color:${momColor(n.mom)}">${momentum}</span></span> · <span style="white-space:nowrap">RSI <span class="${rsiCls}">${n.rsi??'—'}</span></span>${sig?` · <span style="white-space:nowrap">${sigTxt}</span>`:''}<br>风险贡献 ${c?pct(c.riskPct):'—'} · 风险−资金 ${c?ppf(c.gap):'—'} · 偏离目标 ${d?ppf(d.drift):'—'}</span></div>
      ${bl.length?`<div class="smc-bias">${biasHtml}</div>`:''}</div>`;
    return {attn,attnScore,w,html,card};
  });
  data.sort((a,b)=>b.attnScore-a.attnScore||b.w-a.w);
- return `<div class="card t1"><div class="dh"><h2 class="t">决策一览<span class="t-en">Decision Board</span></h2><span class="nm">每只持仓的 技术 · 风险 · 行为 · 再平衡偏离 同屏，联合评估而非逐项割裂（点击看个股）</span></div>
+ return `<div class="card t1 decision-board"><div class="dh"><h2 class="t">决策一览</h2><span class="nm">按预警优先级 · ${data.length} 只持仓</span><label class="score-mode"><input type="checkbox" onchange="this.closest('.decision-board').classList.toggle('expanded',this.checked)">完整指标</label></div>
    <div class="scroll score-tablewrap"><table><thead><tr><th class="l">代码</th><th>市值/权重</th><th>未实现%</th><th>状态</th><th>${gl('mom','动能')}</th><th>${gl('rsi','RSI')}</th><th>${gl('cross','最近信号')}</th><th>${gl('rc','风险贡献')}</th><th title="该标的风险占比减资金占比，正(红)=隐藏的波动放大器、负(绿)=分散器">风险−资金</th><th class="l">行为标记</th><th title="按你在再平衡计划里设定的区间，当前权重偏离目标多少">偏离目标</th><th>${gl('attn','关注度')}</th></tr></thead>
    <tbody>${data.map(r=>r.html).join('')}</tbody></table></div>
    <div class="score-cards" aria-label="决策一览（手机版卡片）">${data.map(r=>r.card).join('')}</div>
@@ -4958,18 +5886,22 @@ function scorecardCard(){
 }
 function wholeAccountCard(){
  const A=DATA.account;if(!A)return`<div class="card t1"><div class="dh"><h2 class="t">账户快照不可用<span class="t-en">Account Snapshot Missing</span></h2><span class="chip" style="color:var(--accent);border-color:var(--chip-bd-amber)">数据缺口</span></div><div class="note" style="line-height:1.7">当前仅能展示股票层分析；未读取到现金、待结算、期权腿和账户快照日。请用含完整 Fidelity 持仓的 CSV 重跑 <b>python3 sync.py</b>。在补齐前，不要把股票市值当作全账户净清算值。</div></div>`;
- const tiles=[['账户快照算术总额',fmt(A.netWorthWhole)],['股票',fmt(A.equity)],['已知正现金',fmt(A.cashTotal)],
+ const U=A.unsettledActivity||{},applied=+(A.unsettledActivityCashApplied||0),candidate=+(A.unsettledActivityCashCandidate||0);
+ const tiles=[...(applied?[['调整后全账户估值（估计）',fmt(A.adjustedNetWorthWhole)]]:[]),
+   ['券商 CSV 重建总额',fmt(A.brokerReconstructedNetWorth??A.netWorthWhole)],['股票市值',fmt(A.equity)],['已知正现金',fmt(A.cashTotal)],
    ['期权净·市价',`<span class="${cls(A.optMarkNet)}">${fmt(A.optMarkNet)}</span>`],['待结算',fmt(A.pending)]];
  const raw=[{label:'股票',value:+A.equity||0,color:'#E8B339'},{label:'已知正现金',value:+A.cashTotal||0,color:'#888D96'},{label:'期权净市价',value:+A.optMarkNet||0,color:'#7F8794'},{label:'待结算',value:+A.pending||0,color:'#555A63'}];
  const assets=raw.filter(x=>x.value>0),liabs=raw.filter(x=>x.value<0).map(x=>Object.assign({},x,{value:Math.abs(x.value)}));
  const barRow=(label,rows,tone)=>{const total=rows.reduce((n,x)=>n+x.value,0);return `<div style="margin-top:10px"><div style="display:flex;justify-content:space-between;gap:8px"><span class="kl-l">${label}</span><span class="kl-v ${tone}">${fmt(tone==='neg'?-total:total)}</span></div>${total?`<div style="display:flex;height:14px;border-radius:6px;overflow:hidden;margin:5px 0 5px;background:var(--bg2)">${rows.map(x=>`<div title="${esc(x.label)} ${fmt(x.value)}" style="width:${x.value/total*100}%;background:${x.color}"></div>`).join('')}</div><div class="legend">${rows.map(x=>`<span><i style="background:${x.color}"></i>${x.label} ${fmt(x.value)}</span>`).join('')}</div>`:`<div class="note" style="margin-top:4px">无</div>`}</div>`;};
  const composition=barRow('资产（正额分项）',assets,'')+barRow('负债 / 净负额（单独展示）',liabs,'neg');
  const cashRows=(A.cash||[]).map(c=>`<tr><td class="l">${esc(c.acct)}</td><td class="l">${esc(c.sym)}</td><td style="text-align:right">${fmt(c.value)}</td></tr>`).join('');
+ const unsettledNote=(applied||candidate||U.warning)?`<div class="note" style="line-height:1.65;margin-top:8px;padding:9px 11px;background:rgba(232,179,57,.07);border-radius:var(--r-card)"><b>未结算活动现金：</b>${applied?`根据成交/交割日期并由 Percent of account 舍入反推确认，估计补入 ${fmt(applied)}；调整后全账户估值 ${fmt(A.adjustedNetWorthWhole)}。`:`候选 ${fmt(candidate)} 未补入券商重建总额。`}${U.warning?` ${esc(U.warning)}`:''}<br><span style="color:var(--faint)">来源：${esc(U.provenance||'Account History settlement dates')}</span></div>`:'';
  return `<div class="card t1">
    <div class="dh"><h2 class="t">账户快照总额<span class="t-en">Provisional Snapshot</span></h2><span class="nm">截至 ${esc(A.asOf)} · CSV 算术恒等式，不等于券商实时 net liquidation</span></div>
    <div class="badges">${tiles.map(t=>`<div class="badge"><div class="l">${t[0]}</div><div class="v">${t[1]}</div></div>`).join('')}</div>
    ${composition}
-   <div class="note" style="line-height:1.6;margin-top:8px">CSV 恒等式：股票 ${fmt(A.equity)} ＋ 已知正现金 ${fmt(A.cashTotal)} ＋ 期权净 last-price ${fmt(A.optMarkNet)} ＋ 待结算 ${fmt(A.pending)} ＝ 快照算术总额 ${fmt(A.netWorthWhole)}。资产与负债用<b>两条各自 100% 的组成条</b>表示，负期权/待结算不再被截掉或伪装成资产权重。<b>加法核对精确，但价值是暂定的</b>：期权各腿可能是异步 last trade。</div>
+   <div class="note" style="line-height:1.6;margin-top:8px">券商 CSV 恒等式：股票市值 ${fmt(A.equity)} ＋ 已知正现金 ${fmt(A.cashTotal)} ＋ 期权净 last-price ${fmt(A.optMarkNet)} ＋ 券商 Pending activity ${fmt(A.pending)} ＝ 券商重建总额 ${fmt(A.brokerReconstructedNetWorth??A.netWorthWhole)}。这组字段与原始持仓导出逐分核对；${applied?`调整后估值另加未结算活动现金估计 ${fmt(applied)}，不改写券商字段。`:'没有把未确认候选写入总额。'}<b>加法核对精确，但期权 last-price 估值仍是暂定的。</b></div>
+   ${unsettledNote}
    <div class="scroll" style="margin-top:8px"><table><thead><tr><th class="l">账户</th><th class="l">货币基金</th><th style="text-align:right">当前价值</th></tr></thead><tbody>${cashRows}<tr style="border-top:1px solid #1A1C21"><td class="l"><b>合计</b></td><td></td><td style="text-align:right"><b>${fmt(A.cashTotal)}</b></td></tr></tbody></table></div>
    <div class="note" style="margin-top:6px"><b>已知正现金</b>仅含 Fidelity 货币基金核心正余额；<b>保证金借记 (margin debit) 与购买力不在本导出中</b>，待结算另列。不要把它当作可动用现金或实时清算值。<b>非投资建议。</b></div>
  </div>`;}
@@ -4990,6 +5922,37 @@ function optionsExposureCard(){
    ${legsHtml}${tbl}
    <div class="note" style="margin-top:10px;padding:9px 11px;background:rgba(232,179,57,.07);border-radius:var(--r-card);line-height:1.65"><b>重要：</b>CSV 给的是各腿 <b>Last Price</b>，不是同一时刻 bid/ask mid；深度价内/低流动性腿可能异步，组合净值会失真。这里也没有 delta、gamma、名义本金或 margin debit。${(()=>{const a=[...new Set(A.optLegs.map(l=>l.type||'—'))].map(esc);return A.optLegs.length+' 条期权腿，'+(a.length===1?'均在 <b>'+a[0]+'</b> 账户':'分布于 <b>'+a.join(' / ')+'</b> 账户');})()}。<b>非投资建议。</b></div>
    <div class="note" style="margin-top:6px">Thaler 2016 · p.1582 / p.1589 / p.1594</div>`);}
+function ndxCreditSpreadBarChart(rows){
+ const data=(rows||[]).filter(r=>r&&r.pnlKind==='REALIZED'&&Number.isFinite(Number(r.pnl)));
+ if(!data.length)return'<div class="note" style="margin-top:10px">当前累计历史中没有可高置信重建的已完成 NDX credit spread。</div>';
+ const W=Math.max(760,data.length*112+104),H=318,mL=72,mR=24,mT=28,mB=72,pw=W-mL-mR,ph=H-mT-mB;
+ const values=data.map(r=>Number(r.pnl)),rawMin=Math.min(0,...values),rawMax=Math.max(0,...values);
+ const nt=niceTicks(rawMin,rawMax,4),ymin=nt.min,ymax=nt.max,yc=v=>mT+(ymax-v)/(ymax-ymin)*ph;
+ const y0=yc(0),step=pw/data.length,bw=Math.min(62,step*.54);
+ let el=regMarks(mL,mT,pw,ph);
+ nt.ticks.forEach(v=>{const y=yc(v),zero=Math.abs(v)<1e-9;el+=`<line x1="${mL}" y1="${y}" x2="${W-mR}" y2="${y}" stroke="${zero?C.mut:C.line}" stroke-width="${zero?1.4:1}"/><text x="${mL-9}" y="${y+4}" fill="${C.mut}" font-size="11" text-anchor="end">${fmt(v,0)}</text>`;});
+ data.forEach((r,i)=>{const v=Number(r.pnl),x=mL+step*i+(step-bw)/2,yv=yc(v),y=Math.min(y0,yv),h=Math.max(2,Math.abs(y0-yv)),color=v>0?C.green:(v<0?C.red:C.mut),outcome=String(r.outcomeDate||r.expiry||'—'),md=outcome.length>=10?outcome.slice(5,7)+'/'+outcome.slice(8,10):outcome,type=r.type==='CCS'?'CALL':'PUT',value=(v>0?'+':'')+fmt(v,0),detail=`${outcome} · ${type} credit · short ${fmtN(r.shortStrike,0)} / long ${fmtN(r.longStrike,0)} · ${value}`;
+   const labelY=v>=0?Math.max(15,y-8):Math.min(H-mB+22,y+h+17);
+   el+=`<g role="group" aria-label="${esc(detail)}"><title>${esc(detail)}</title><rect x="${x}" y="${y}" width="${bw}" height="${h}" rx="3" fill="${color}" fill-opacity=".86"/><text x="${x+bw/2}" y="${labelY}" fill="${color}" font-size="12" font-weight="500" text-anchor="middle">${esc(value)}</text><text x="${x+bw/2}" y="${H-mB+24}" fill="${C.mut2}" font-size="11" text-anchor="middle">${esc(md)}</text><text x="${x+bw/2}" y="${H-mB+41}" fill="${color}" font-size="11" font-weight="500" text-anchor="middle">${type}</text><text x="${x+bw/2}" y="${H-mB+57}" fill="${C.mut}" font-size="10" text-anchor="middle">${fmtN(r.shortStrike,0)}/${fmtN(r.longStrike,0)}</text></g>`;
+ });
+ return `<div class="chartbox wide-mobile"><svg role="img" aria-label="NDX call credit spread 与 put credit spread 每笔已实现盈亏柱状图" viewBox="0 0 ${W} ${H}" style="min-width:${W}px" preserveAspectRatio="xMidYMid meet">${el}</svg></div>`;
+}
+function ndxCreditSpreadPerformanceCard(){
+ const P=DATA.ndxCreditSpreads;if(!P)return'';
+ const rows=(P.rows||[]).filter(r=>r&&r.pnlKind==='REALIZED');
+ const s=P.summary||{},quality=(P.dataQuality||{}).status||'NO_DATA';
+ const total=(Number(s.realizedTotal)>0?'+':'')+fmt(Number(s.realizedTotal)||0),wr=s.winRatePct==null?'—':fmtN(s.winRatePct,1)+'%';
+ const ledger=rows.map(r=>{const won=r.status==='PROFIT',lost=r.status==='LOSS',tone=won?C.green:(lost?C.red:C.mut),status=won?'盈利':(lost?'亏损':'持平'),type=r.type==='CCS'?'Call credit':'Put credit',shared=r.possibleSharedMultiLegOrder?' <span class="note">同组翼*</span>':'';
+   return `<tr><td class="l">${esc(r.openDate)} → ${esc(r.outcomeDate||r.expiry)}</td><td class="l"><span class="chip" style="color:${tone};border-color:${chipBd(tone)}">${esc(type)}</span>${shared}</td><td>${fmtN(r.shortStrike,0)} short / ${fmtN(r.longStrike,0)} long</td><td>${fmtN(r.contracts,0)}</td><td class="l"><span style="color:${tone};font-weight:500">${status}</span></td><td class="${cls(r.pnl)}">${r.pnl>0?'+':''}${fmt(r.pnl)}</td></tr>`;}).join('');
+ const review=(P.dataQuality&&P.dataQuality.reviews||[]).length?`<div class="note" style="margin-top:8px;color:${C.red}">另有 ${(P.dataQuality.reviews||[]).length} 组数据因配对或结算证据不足未计入。</div>`:'';
+ return `<div class="card">
+   <div class="dh"><h2 class="t">NDX Credit Spread 战绩<span class="t-en">REALIZED SCORECARD</span></h2><span class="nm">${s.closedCount||0} 笔已完成 · ${s.wins||0} 胜 / ${s.losses||0} 负 · 胜率 ${wr} · 累计 <span class="${cls(s.realizedTotal)}">${total}</span></span></div>
+   <div class="legend"><span><i style="background:${C.green}"></i>盈利</span><span><i style="background:${C.red}"></i>亏损</span>${s.openCount?`<span class="chip">${s.openCount} 组持有中 · 不计入战绩</span>`:''}${quality==='PASS'?'<span class="chip" style="color:var(--green);border-color:var(--chip-bd-green)">BROKER CASH · PASS</span>':'<span class="chip" style="color:var(--red);border-color:var(--chip-bd-red)">DATA REVIEW</span>'}</div>
+   ${ndxCreditSpreadBarChart(rows)}
+   <div class="scroll" style="margin-top:8px"><table><thead><tr><th class="l">开仓 → 结果日</th><th class="l">类型</th><th>执行价</th><th>张数</th><th class="l">结果</th><th>P&amp;L</th></tr></thead><tbody>${ledger||'<tr><td class="l" colspan="6">暂无已完成战绩。</td></tr>'}</tbody></table></div>
+   <div class="note" style="margin-top:9px;line-height:1.65">只统计 <b>NDX/NDXP 已平仓或明确到期</b>的 Call/Put credit vertical；当前持仓不进入胜率。P&amp;L 直接汇总 Fidelity <b>Amount ($)</b>，包含导出中已知费用。到期柱使用合约到期日，提前平仓使用实际平仓日。${rows.some(r=>r.possibleSharedMultiLegOrder)?'<br>* 同一开仓日与到期日的 Call/Put 两翼可能属于一组 iron condor；CSV 没有组合订单 ID，因此按你的要求拆成两根柱，不宣称它们是两张独立订单。':''}</div>${review}
+ </div>`;
+}
 function optionsSpreadLedgerCard(){
  const A=DATA.account;if(!A||!A.optLegs||!A.optLegs.length)return'';
  const spreads=A.optionSpreads||[];
@@ -5006,22 +5969,31 @@ function optionsSpreadLedgerCard(){
 function optionResidualRiskCard(){
  const R=DATA.account&&DATA.account.optionRisk;if(!R||!(R.rows||[]).length)return'';
  const S0=R.summary||{};
- const rows=R.rows.map(r=>`<tr><td class="l"><b>${esc(r.sym)}</b><br><span class="note">${esc(r.name||'')}</span></td><td>${r.contracts}</td><td><span class="chip" style="color:${r.riskClass==='MARGIN_SHORT_PUT'||r.riskClass==='UNCOVERED_CALL'?'#E5707A':'#E8B339'}">${esc(r.riskClass)}</span></td><td>${r.assignmentValue!=null?fmt(r.assignmentValue):(r.maxLoss!=null?fmt(r.maxLoss):'—')}</td><td class="${cls(r.currentPnl)}">${fmt(r.currentPnl)}</td><td class="l">${esc(r.riskNote||'—')}</td></tr>`).join('');
+ const riskLabel=r=>r.riskClass==='CASH_SECURED_PUT'?'KNOWN_CASH_COVERED_PUT':(r.riskClass==='MARGIN_SHORT_PUT'?'KNOWN_CASH_UNCOVERED_PUT':r.riskClass);
+ const rows=R.rows.map(r=>`<tr><td class="l"><b>${esc(r.sym)}</b><br><span class="note">${esc(r.name||'')}</span></td><td>${r.contracts}</td><td><span class="chip" style="color:${r.riskClass==='MARGIN_SHORT_PUT'||r.riskClass==='UNCOVERED_CALL'?'#E5707A':'#E8B339'}">${esc(riskLabel(r))}</span></td><td>${r.assignmentValue!=null?fmt(r.assignmentValue):(r.maxLoss!=null?fmt(r.maxLoss):'—')}</td><td class="${cls(r.currentPnl)}">${fmt(r.currentPnl)}</td><td class="l">${esc(r.riskNote||'—')}</td></tr>`).join('');
  return foldCard('未配对期权风险','单腿不能被垂直价差净额掩盖',`
   <div class="badges">
-   <div class="badge"><div class="l">Margin short puts</div><div class="v">${S0.marginShortPutContracts||0}</div></div>
+   <div class="badge"><div class="l">已知现金未覆盖 puts</div><div class="v">${S0.marginShortPutContracts||0}</div></div>
    <div class="badge"><div class="l">Put assignment</div><div class="v">${fmt(S0.shortPutAssignmentValue)}</div></div>
    <div class="badge"><div class="l">Covered calls</div><div class="v">${S0.coveredCallContracts||0}</div></div>
    <div class="badge"><div class="l">Uncovered calls</div><div class="v">${S0.uncoveredCallContracts||0}</div></div>
    <div class="badge"><div class="l">Long premium at risk</div><div class="v">${fmt(S0.longPremiumAtRisk)}</div></div>
   </div>
   <div class="scroll" style="margin-top:10px"><table><thead><tr><th class="l">合约</th><th>张数</th><th>结构</th><th>指派值 / Max loss</th><th>P&amp;L</th><th class="l">核对</th></tr></thead><tbody>${rows}</tbody></table></div>
-  <div class="note" style="margin-top:8px">Cash-secured 判断只使用<b>同账户已知货币基金现金</b>；不把 margin buying power 当现金。Covered call 也按同账户正股股数核对。<b>非投资建议。</b></div>`);}
+  <div class="note" style="margin-top:8px">Put 的“已知现金覆盖”只是把<b>同账户货币基金现金</b>按执行价做压力测试分配；不代表券商已预留现金担保，也未计入 margin buying power，待结算支出还会进一步降低覆盖。Covered call 按同账户正股股数核对。<b>非投资建议。</b></div>`);}
+function openDiagnostics(){
+ ovGo('nw',{scroll:false});
+ const details=document.getElementById('data-diagnostics');
+ if(!details)return;
+ details.open=true;
+ details.querySelector('summary').focus({preventScroll:true});
+ details.scrollIntoView({block:'start',behavior:PRM?'instant':'smooth'});
+}
 function diagnosticsCard(){
  const mode=S.priceMode==='mark-to-market'?'Yahoo mark-to-market':'Fidelity snapshot';
  const refreshed=S.refreshedPriceCount!=null?`${S.refreshedPriceCount}/${S.numHeld} held prices refreshed`:'—';
  const healthRows=FRESH.artifacts.map(x=>`<tr><td class="l">${esc(x.artifact)}</td><td>${esc(x.status||'—')}${x.stale?' · stale':''}</td><td>${esc(x.asOf||'—')}</td><td>${esc(x.generatedAt||'—')}</td><td>${esc(x.schemaVersion||'—')}</td><td class="l">${esc(x.reason||'—')}</td></tr>`).join('');
- return `<div class="card"><details><summary>数据新鲜度 / 口径诊断</summary>
+ return `<div class="card"><details id="data-diagnostics"><summary>数据新鲜度 / 口径诊断</summary>
    <div class="badges" style="margin-top:10px">
     <div class="badge"><div class="l">生成时间</div><div class="v" style="font-size:var(--t-base)">${esc(S.generatedAt||'—')}</div></div>
     <div class="badge"><div class="l">价格口径</div><div class="v" style="font-size:var(--t-base)">${mode}</div></div>
@@ -5073,8 +6045,6 @@ function bridgeCard(){
  </div>${gapCard}`;
 }
 function insightBanner(){
- let dismissed=false;try{dismissed=localStorage.getItem('ptrak.onboard.v1')==='done';}catch(e){}
- const guide=dismissed?`<button type="button" class="microbtn" onclick="try{localStorage.removeItem('ptrak.onboard.v1')}catch(e){};renderOverview()">显示新手指南</button>`:'';
  const A=DATA.account,X=DATA.alloc,Q=DATA.qqqTqqq,pr=S.curReturn,sp=S.spReturn,nq=S.nasdaqReturn,gap=S.behaviorGap;
  const al=(sp!=null)?pr-sp:null,lt=X&&X.largestTheme,lk=(seg,t)=>`<span class="ib-lk" role="button" tabindex="0" onclick="ovGo('${seg}')">${t} →</span>`;
  const stockChip=(sym,seg)=>`<span class="ib-lk" role="button" tabindex="0" data-sym="${esc(sym)}" data-stock-seg="${esc(seg||'')}" onclick="stockGo(this.dataset.sym,this.dataset.stockSeg||null)">${esc(sym)}</span>`;   // no trailing arrow; the surrounding sentence supplies the action verb
@@ -5082,25 +6052,18 @@ function insightBanner(){
  const AM=buildAlertModel(),actionable=AM.actionable,primary=actionable[0]||null;
  const heldStocks=stocks.filter(s=>s.held);
  let heroTone, heroTxt;
- if(!primary){heroTone='var(--green)'; heroTxt=`当前无可执行警报 · 区间收益 <b class="${cls(pr)}">${pct(pr)}</b>${al!=null?` · ${al>=0?'跑赢':'跑输'}标普 ${ppf(al)}`:''}`;}
+ if(!primary){heroTone='var(--green)'; heroTxt=`当前没有触发的预警 · 区间收益 <b class="${cls(pr)}">${pct(pr)}</b>${al!=null?` · ${al>=0?'跑赢':'跑输'}标普 ${ppf(al)}`:''}`;}
  else {
   const critical=actionable.filter(x=>x.level==='critical').length;
   heroTone=critical?'var(--red)':'var(--amber-line)';
   const first=primary.sym?`${stockChip(primary.sym,primary.stockSeg)} · ${esc(primary.label)}`:lk(primary.seg||'score',esc(primary.label));
-  heroTxt=`${actionable.length} 件去重预警${critical?` · ${critical} 件紧急`:''} · 先核对 ${first}`;
+  heroTxt=`${actionable.length} 件预警${critical?` · ${critical} 件紧急`:''} · 先核对 ${first}`;
  }
  const alertRows=AM.items.slice(0,8).map(a=>{const c=a.level==='critical'?'var(--red)':(a.level==='warn'?'var(--accent)':'var(--mut)');return `<button type="button" class="chip" data-sym="${esc(a.sym||'')}" data-stock-seg="${esc(a.stockSeg||'')}" data-ov-seg="${esc(a.seg||'score')}" style="color:${c};border-color:${a.level==='critical'?'var(--chip-bd-red)':(a.level==='warn'?'var(--chip-bd-amber)':'var(--line)')}" onclick="this.dataset.sym?stockGo(this.dataset.sym,this.dataset.stockSeg||null):ovGo(this.dataset.ovSeg)" title="${esc(a.detail)}">${a.level==='critical'?'●':'▲'} ${esc(a.label)}</button>`;}).join(' ');
- // one Barometer, one home (the masthead band) — the hero row carries only its text echo
- const qSer=(Q&&Q.available&&Q.series)?Q.series.slice(-60):[];
- let ribbon='';
- if(qSer.length>5){
-  const _st=qSer[qSer.length-1].state;
-  ribbon=`<span style="margin-left:auto;flex:none;font:600 10px/1 var(--f-mono);letter-spacing:.04em;color:var(--faint)" title="详见页顶气压带 · 点击带子打开决策台">QQQ 60D · <span style="color:${qStateColor(_st)}">${qStateLabel(_st)}</span></span>`;
- }
  // 今日先看: top movers by |dayChange| ride the hero row (tap a chip to drill in)
  const movers=heldStocks.filter(s=>s.dayChangePct!=null).sort((a,b)=>Math.abs(b.dayChangePct)-Math.abs(a.dayChangePct)).slice(0,3);
  const moversChips=movers.map(s=>`<span class="chip" style="cursor:pointer" role="button" tabindex="0" data-sym="${esc(s.sym)}" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.click();}" onclick="stockGo(this.dataset.sym)">${esc(s.sym)} <span class="${cls(s.dayChangePct)}">${s.dayChangePct>0?'+':''}${s.dayChangePct.toFixed(2)}%</span></span>`).join(' ');
- const hero=`<div class="ib-hero" style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:12px 14px;margin:0 -6px 4px;background:var(--panel2);border-radius:4px"><span style="width:3px;height:17px;border-radius:1px;background:${heroTone};flex:none" aria-hidden="true"></span><span class="verdict" style="flex:1 1 auto;min-width:200px">${heroTxt}</span>${moversChips?`<span style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;flex:none">${moversChips}</span>`:''}${ribbon}</div>`;
+ const hero=`<div class="brief-main"><span class="brief-title">组合预警</span><span class="verdict">${heroTxt}</span></div>`;
  // Detailed rows preserved behind <details> — power users still get them but won't see them first
  const l1=`股票现值 <b>${fmt(S.marketValue)}</b>，未实现 <b class="${cls(S.unrealized)}">${fmt(S.unrealized)}</b>（区间 <b class="${cls(pr)}">${pct(pr)}</b>${al!=null?`，${al>=0?'跑赢':'跑输'}标普 ${ppf(al)}`:''}${(nq!=null&&pr<nq)?`，但略输纳指 ${ppf(pr-nq)}`:''}）`;
  const l2=lt?`最大风险 → <b>${lt.theme}</b> 占 ${lt.weightPct.toFixed(0)}% 资金${lt.riskPct!=null?`、${lt.riskPct.toFixed(0)}% 风险`:''}（${lt.n} 只，${(X.conc&&X.conc.effNRisk!=null)?`实际≈ ${X.conc.effNRisk.toFixed(0)} 笔独立押注`:'高度相关'}）`:'';
@@ -5110,9 +6073,10 @@ function insightBanner(){
  const nq21=Q&&Q.available&&(Q.nextTriggers||[]).find(x=>x.name==='EMA21 期权');
  const qTrail=Q&&Q.available&&Q.trailing;
  const qBrief=Q&&Q.available?`QQQ 天气 → <b>${Q.state.label}</b>，老师动作 <b style="color:${Q.state.tone==='neg'?'var(--red)':(Q.state.tone==='pos'?'var(--green)':'var(--mut)')}">${(Q.decisionPanel&&Q.decisionPanel.headline)||Q.state.action}</b>；下个触发：EMA8 ${nq8?fmt(nq8.level)+' ('+(nq8.distancePct>=0?'+':'')+nq8.distancePct+'%)':'—'} / EMA21 ${nq21?fmt(nq21.level)+' ('+(nq21.distancePct>=0?'+':'')+nq21.distancePct+'%)':'—'}；QQQ 3ATR 防守 ${qTrail?fmt(qTrail.qqqTrail3Atr):'—'}`:'';
- return `<div class="card ib" style="--hero-tone:${heroTone}"><div class="dh"><h2 class="t-cap">今日要点 · 一句话先看</h2>${guide}</div>
+ return `<div class="card ib" style="--hero-tone:${heroTone}">
    ${hero}
-   <details style="margin-top:10px"><summary style="cursor:pointer;color:var(--mut);font-size:var(--t-sm);padding:6px 0">看其他信号 ▾</summary>
+   <details style="margin-top:10px"><summary style="cursor:pointer;color:var(--mut);font-size:var(--t-sm);padding:6px 0">查看信号明细</summary>
+     ${moversChips?`<div class="ib-row">当日波动较大　${moversChips}</div>`:''}
      ${alertRows?`<div class="ib-row"><b>共用警报账本</b><div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:7px">${alertRows}</div></div>`:''}
      <div class="ib-row">${l1} ${lk('nw','净值')}${lk('cmp','指数对比')}</div>
      ${qBrief?`<div class="ib-row">${qBrief} ${lk('qt','老师策略台')}</div>`:''}
@@ -5252,7 +6216,6 @@ function qqqTqqqTab(){
  ${legs}`;
 }
 // Panel renderers for the overview: each returns HTML for its seg panel. Called on demand by ensureOvPanel().
-// Lazy-rendering cuts initial paint from ~267KB innerHTML to ~30KB; deferred panels populate after first paint via requestIdleCallback.
 function _ovPanelEnv(){
  const pr=S.curReturn,sp=S.spReturn,nq=S.nasdaqReturn,ser=DATA.series||[];
  const cards=[
@@ -5330,6 +6293,15 @@ function finOmittedRows(){const D=finData();return D&&Array.isArray(D.omitted)?D
 function finFind(sym){sym=(sym||'').toUpperCase();return finRows().find(r=>(r.ticker||'').toUpperCase()===sym)||null;}
 function finOmitFind(sym){sym=(sym||'').toUpperCase();return finOmittedRows().find(r=>(r.ticker||'').toUpperCase()===sym)||null;}
 function finReasonText(r){const x=((r&&r.gateReasons||[])[0]||{}).detail||'';return x.length>110?finEsc(x.slice(0,107))+'...':finEsc(x);}
+function finOfficialResearch(sym){
+ const D=DATA.companyDeepDives||{},key=String(sym||'').toUpperCase();
+ const company=(D.companies||[]).find(c=>[c.ticker,...(c.aliases||[])].some(x=>String(x||'').toUpperCase()===key));
+ if(!company)return null;
+ const snapshots=company.financialSnapshots||[],metrics=snapshots.flatMap(x=>x.metrics||[]);
+ const scoreMetric=metrics.find(m=>/fundamental.*score|financial.*health.*score/i.test(String(m.id||'')+' '+String(m.label||'')));
+ const latest=snapshots.slice().sort((a,b)=>String(a.period||'').localeCompare(String(b.period||''))).slice(-1)[0]||{};
+ return {company,score:scoreMetric&&Number.isFinite(Number(scoreMetric.value))?Number(scoreMetric.value):null,period:latest.period||'—',researchAsOf:company.researchAsOf||D.researchAsOf||'—'};
+}
 function financialMiniBadge(sym){
  const r=finFind(sym),o=finOmitFind(sym);
  if(r){const c=finTone(r.gate);return `<span class="chip" style="color:${c};border-color:${chipBd(c)};cursor:pointer" role="button" tabindex="0" data-sym="${finEsc(sym)}" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.click();}" onclick="stockGo(this.dataset.sym,'fin')" title="FMP 财务状态：${finEsc(r.gate)}">${finEsc(r.gate)} · ${r.finalScore??'—'}</span>`;}
@@ -5341,7 +6313,7 @@ function financialStatusCard(){
  if(!D||!Array.isArray(D.scores)){
   return `<div class="card t1"><div class="dh"><h2 class="t">财务状态<span class="t-en">FMP Lens</span></h2><span class="nm">财务质量 · 财报记录 · 下一财报风险</span></div><div class="note" style="line-height:1.8">暂无 FMP 财务状态数据。<br>生成方式：把 FMP key 放在 <b>~/.config/ptrak/fmp.json</b> 或 <b>FMP_API_KEY</b>，运行 <b>python3 scripts/financial_status_score.py</b> 写入 <b>output/financial_status.json</b>，再跑 <b>python3 sync.py</b> 或 <b>python3 generate.py --no-fetch</b>。<b>研究框架，非投资建议。</b></div></div>`;
  }
- const sum=D.summary||{},counts=D.counts||{},rows=D.scores||[],om=D.omitted||[],gates=sum.gateCounts||{};
+ const sum=D.summary||{},counts=D.counts||{},rows=D.scores||[],om=D.omitted||[],gates=sum.gateCounts||{},dd=DATA.companyDeepDives||{},coverage=(dd.summary||{}).portfolioCoverage||{};
  const gateChip=g=>{const c=finTone(g);return `<span class="chip" style="color:${c};border-color:${chipBd(c)}">${finEsc(g)}</span>`;};
  const reason=r=>{const x=((r.gateReasons||[])[0]||{}).detail||'';return x.length>96?finEsc(x.slice(0,93))+'...':finEsc(x);};
  const leaders=(sum.leaders||[]).map(x=>`<span class="chip" style="color:${finScoreColor(x.score)};border-color:${chipBd(finScoreColor(x.score))}">${finEsc(x.ticker)} ${x.score} · ${finEsc(x.gate)}</span>`).join(' ');
@@ -5354,48 +6326,52 @@ function financialStatusCard(){
   ['Gates',`Strong ${gates.STRONG_FINANCIALS||0} · Healthy ${gates.HEALTHY_WATCH||0}`,`Review ${gates.FINANCIAL_REVIEW||0} · Data ${gates.DATA_REVIEW||0}`],
  ['FMP Usage',`${sum.apiCalls??0} fresh · ${sum.cacheHits??0} cache`,(sum.apiErrors||[]).length?`${(sum.apiErrors||[]).length} endpoint restrictions/errors logged`:'no endpoint errors logged'],
   ['Source Coverage',Object.entries(sum.sourceFamilyCounts||{}).map(([k,v])=>`${k} ${v}`).join(' · ')||'—',`enabled ${(D.sourcesEnabled||[]).join(', ')||'—'}${D.secUserAgentConfigured?' · SEC on':' · SEC UA missing'}`],
+  ['Official Research',coverage.coveredHeldCompanyCount==null?'—':`${coverage.coveredHeldCompanyCount} / ${coverage.heldCompanySecurityCount}`,coverage.missingHeldCompanyTickers?.length?`missing ${coverage.missingHeldCompanyTickers.join(', ')}`:`official-source dossiers · ${coverage.portfolioAsOf||dd.asOfDate||'—'}`],
+  ['Fund Products',`${sum.fundProductResearchCount??0} / ${counts.omitted??0}`,`separate structure scores · ${sum.fundProductResearchAsOf||'—'}`],
  ];
- const table=rows.map(r=>{const m=r.metrics||{},e=r.earnings||{},c=finScoreColor(r.finalScore),rc=finRiskColor(r.nextEarningsRiskIndex);
+ const table=rows.map(r=>{const m=r.metrics||{},e=r.earnings||{},c=finScoreColor(r.finalScore),rc=finRiskColor(r.nextEarningsRiskIndex),official=finOfficialResearch(r.ticker);
   return `<tr style="cursor:pointer" tabindex="0" data-sym="${finEsc(r.ticker)}" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.click();}" onclick="stockGo(this.dataset.sym,'fin')">
    <td class="l"><b>${finEsc(r.ticker)}</b><br><span class="note">${finEsc(r.name)}</span><br><span class="note">src ${finEsc((r.sourceFamilies||[]).join('+')||'—')}</span></td>
    <td>${gateChip(r.gate)}</td>
    <td><span style="font-family:var(--f-mono);font-size:15px;color:${c}">${r.finalScore??'—'}</span></td>
    <td>${r.financialStatusScore??'—'}<br><span class="note">利 ${r.components?.profitability??'—'} · 资 ${r.components?.balanceSheet??'—'} · 现 ${r.components?.cashFlow??'—'}</span></td>
    <td>${r.earningsReportScore??'—'}<br><span class="note">EPS beat ${e.epsBeatRate==null?'—':finPct(e.epsBeatRate)}</span></td>
+   <td>${official&&official.score!=null?`<span style="color:${finScoreColor(official.score)}">${official.score.toFixed(1)}</span>`:'—'}<br><span class="note">${official?finEsc(official.period)+' · '+finEsc(String(official.researchAsOf).slice(0,10)):'dossier missing'}</span></td>
    <td><span style="color:${rc}">${r.nextEarningsRiskIndex??'—'}</span><br><span class="note">${finEsc(e.nextDate||'—')}${e.daysToNext==null?'':' · '+e.daysToNext+'d'}${e.nextTime?' · '+finEsc(e.nextTime):''}</span></td>
    <td>${finPct(r.portfolioWeightPct,2)}<br><span class="note">${fmt(r.value)}</span></td>
    <td>${m.piotroskiScore??'—'} / ${m.altmanZScore??'—'}<br><span class="note">ROE ${finRatioPct(m.returnOnEquityTTM)} · FCFy ${finRatioPct(m.freeCashFlowYieldTTM)}</span></td>
    <td>${finRatioPct(m.revenueGrowthAvg)}<br><span class="note">net margin ${finRatioPct(m.netMarginTTM)} · P/E ${finNum(m.priceToEarningsTTM)}</span></td>
    <td class="l"><span class="note">${reason(r)||'—'}</span></td>
   </tr>`;}).join('');
- const mobile=rows.map(r=>{const e=r.earnings||{},m=r.metrics||{},c=finScoreColor(r.finalScore);
+ const mobile=rows.map(r=>{const e=r.earnings||{},m=r.metrics||{},c=finScoreColor(r.finalScore),official=finOfficialResearch(r.ticker);
   return `<div class="smc" role="button" tabindex="0" data-sym="${finEsc(r.ticker)}" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.click();}" onclick="stockGo(this.dataset.sym,'fin')">
    <div class="smc-top"><b class="smc-sym">${finEsc(r.ticker)}</b><span class="smc-state" style="color:${c}">Lens ${r.finalScore??'—'} · Fin ${r.financialStatusScore??'—'}</span><span class="smc-pnl" style="color:${finTone(r.gate)}">${finEsc(r.gate)}</span></div>
-   <div class="smc-mid">财报 ${r.earningsReportScore??'—'} · event ${r.nextEarningsRiskIndex??'—'} · src ${finEsc((r.sourceFamilies||[]).join('+')||'—')} · ${finEsc(e.nextDate||'earnings n/a')}${e.daysToNext==null?'':' · '+e.daysToNext+'d'} · 仓位 ${finPct(r.portfolioWeightPct,2)}</div>
+   <div class="smc-mid">官方财报分 ${official&&official.score!=null?official.score.toFixed(1):'—'} · ${official?finEsc(official.period):'dossier missing'} · 自动财报 ${r.earningsReportScore??'—'} · event ${r.nextEarningsRiskIndex??'—'} · 仓位 ${finPct(r.portfolioWeightPct,2)}</div>
    <div class="smc-bias">${reason(r)||''} <span class="note">Piotroski ${m.piotroskiScore??'—'} · Altman ${m.altmanZScore??'—'}</span></div>
   </div>`;}).join('');
- const omitted=om.map(o=>`<tr><td class="l"><b>${finEsc(o.ticker)}</b><br><span class="note">${finEsc(o.name)}</span></td><td>${finPct(o.portfolioWeightPct,2)}</td><td>${fmt(o.value)}</td><td class="l"><span class="note">${finEsc(o.reason)}</span></td></tr>`).join('');
+ const omitted=om.map(o=>{const p=o.productResearch||{},u=safeUrl(p.primarySource),lev=p.leverageMultiple&&Number(p.leverageMultiple)!==1?`${p.leverageMultiple}× ${finEsc(p.resetFrequency||'')}`:'1×';return `<tr><td class="l"><b>${finEsc(o.ticker)}</b><br><span class="note">${finEsc(o.name)}</span></td><td>${finPct(o.portfolioWeightPct,2)}</td><td>${fmt(o.value)}</td><td>${p.structureScore??'—'}<br><span class="note">${finEsc(p.productType||'product research missing')}</span></td><td>${p.expenseRatioPct==null?'—':finPct(p.expenseRatioPct,2)}<br><span class="note">${lev}</span></td><td class="l"><span class="note">${finEsc(p.researchSummaryCn||o.reason)}</span></td><td class="l">${u?`<a href="${u}" target="_blank" rel="noopener noreferrer">官方产品页</a>`:'—'}</td></tr>`;}).join('');
  return `<div class="card t1">
    <div class="dh"><h2 class="t">财务状态<span class="t-en">FMP Lens</span></h2><span class="nm">财务质量 · 财报记录 · 下一财报风险 · ${finEsc((D.asOfDate||D.generatedAt||'').slice(0,10)||'—')}</span></div>
-   <div class="note" style="line-height:1.7">This lens scores operating-company holdings using FMP financial scores, TTM ratios, key metrics, financial growth, earnings history, and the earnings calendar. DATA_REVIEW means FMP did not provide enough usable fundamentals under the current API plan; the row remains visible rather than filled with invented data.</div>
+   <div class="note" style="line-height:1.7">两层口径并列：<b>Official</b> 是逐家公司用最新官方财报建立的财务健康分；其余 Lens / Financial / Earnings 是 FMP、Yahoo 与 SEC 标准化数据的自动筛查。DATA_REVIEW 表示自动源不足，不能覆盖或否定官方研究结论。</div>
    <div class="badges">${cards.map(x=>`<div class="badge"><div class="l">${finEsc(x[0])}</div><div class="v">${finEsc(x[1])}</div><div class="note" style="font-size:var(--t-xs);margin-top:2px">${finEsc(x[2])}</div></div>`).join('')}</div>
    ${leaders?`<div style="margin-top:12px"><span class="cap">Leaders</span><div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap">${leaders}</div></div>`:''}
    ${upcoming?`<div style="margin-top:12px"><span class="cap">Upcoming Earnings</span><div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap">${upcoming}</div></div>`:''}
   </div>
   <div class="card">
    <div class="dh"><h2 class="t">Scoreboard<span class="t-en">FIN</span></h2><span class="nm">Lens = 45% 财务状态 + 25% 财报记录 + 20% 下一财报安全 + 10% 数据可信度</span></div>
-   <div class="scroll score-tablewrap"><table><thead><tr><th class="l">Ticker</th><th>Gate</th><th>Lens</th><th>Financial</th><th>Earnings</th><th>Event Risk</th><th>PF</th><th>Piotroski / Altman</th><th>Growth / Value</th><th class="l">Reason</th></tr></thead><tbody>${table}</tbody></table></div>
+   <div class="scroll score-tablewrap"><table><thead><tr><th class="l">Ticker</th><th>Gate</th><th>Lens</th><th>Financial</th><th>Auto Earnings</th><th>Official</th><th>Event Risk</th><th>PF</th><th>Piotroski / Altman</th><th>Growth / Value</th><th class="l">Reason</th></tr></thead><tbody>${table}</tbody></table></div>
    <div class="score-cards" aria-label="财务状态手机版卡片">${mobile}</div>
   </div>
   <div class="card">
-   <div class="dh"><h2 class="t">Coverage<span class="t-en">DATA</span></h2><span class="nm">FMP plan limits and non-company exposures</span></div>
+   <div class="dh"><h2 class="t">基金 / 产品研究<span class="t-en">FUND STRUCTURE</span></h2><span class="nm">公司财报 N/A；用费用、分散度、杠杆与路径风险单独评分</span></div>
    ${apiWarn?`<div style="margin-bottom:12px">${apiWarn}</div>`:'<div class="note" style="line-height:1.6;margin-bottom:12px">No FMP endpoint errors were logged on this run.</div>'}
-   <div class="scroll"><table><thead><tr><th class="l">Omitted</th><th>PF</th><th>Value</th><th class="l">Reason</th></tr></thead><tbody>${omitted||'<tr><td class="l">None</td><td>—</td><td>—</td><td class="l"><span class="note">All held lines were company-like securities.</span></td></tr>'}</tbody></table></div>
+   <div class="scroll"><table><thead><tr><th class="l">Fund</th><th>PF</th><th>Value</th><th>Structure</th><th>Fee / Leverage</th><th class="l">Research</th><th class="l">Source</th></tr></thead><tbody>${omitted||'<tr><td class="l">None</td><td>—</td><td>—</td><td>—</td><td>—</td><td class="l">—</td><td class="l">—</td></tr>'}</tbody></table></div>
    <div class="note" style="margin-top:10px;line-height:1.6">${finEsc(D.disclaimer||'Research framework only, not investment advice.')}</div>
   </div>`;
 }
 function financialStockDetailCard(s){
  const D=finData(),r=finFind(s.sym),o=finOmitFind(s.sym);
+ const official=finOfficialResearch(s.sym);
  const f=s.fib&&s.fib.now,latestSig=(s.fib&&s.fib.signals||[]).slice(-1)[0];
  const journal=journalEntry(s.sym);
  const weight=(r&&r.portfolioWeightPct)||(o&&o.portfolioWeightPct)||(S.marketValue?((s.value||0)/S.marketValue*100):null);
@@ -5414,10 +6390,14 @@ function financialStockDetailCard(s){
   return behaviorCard+`<div class="card"><div class="dh"><h2 class="t">财务状态<span class="t-en">FMP</span></h2><span class="nm">暂无 FMP artifact</span></div><div class="note" style="line-height:1.8">还没有 <b>output/financial_status.json</b>。运行 <b>python3 scripts/financial_status_score.py</b> 后再跑 <b>python3 sync.py</b>，这里会显示该公司的财务质量、财报记录与下一财报风险。</div></div>`;
  }
  if(o&&!r){
+  const p=o.productResearch||{},u=safeUrl(p.primarySource),lev=p.leverageMultiple&&Number(p.leverageMultiple)!==1?`${p.leverageMultiple}× ${finEsc(p.resetFrequency||'daily reset')}`:'1×';
   return behaviorCard+`<div class="card">
-   <div class="dh"><h2 class="t">财务状态<span class="t-en">N/A</span></h2><span class="nm">${finEsc(o.assetClass||'non-company exposure')}</span></div>
-   <div class="badges"><div class="badge"><div class="l">Omitted</div><div class="v">Not Scored</div><div class="note" style="font-size:var(--t-xs);margin-top:2px">${finEsc(o.reason)}</div></div><div class="badge"><div class="l">Portfolio Weight</div><div class="v">${finPct(o.portfolioWeightPct,2)}</div><div class="note" style="font-size:var(--t-xs);margin-top:2px">${fmt(o.value)}</div></div></div>
-   <div class="note" style="line-height:1.65;margin-top:8px">Funds, ETFs, and private/non-listed exposures do not have operating-company financial statements in this FMP company lens. Use the portfolio-level risk/structure pages for these lines.</div>
+   <div class="dh"><h2 class="t">基金产品研究<span class="t-en">FUND STRUCTURE</span></h2><span class="nm">${finEsc(p.productType||o.assetClass||'non-company exposure')}</span></div>
+   <div class="badges"><div class="badge"><div class="l">Company Earnings</div><div class="v">N/A</div><div class="note" style="font-size:var(--t-xs);margin-top:2px">${finEsc(o.reason)}</div></div><div class="badge"><div class="l">Structure Score</div><div class="v">${p.structureScore??'—'}</div><div class="note" style="font-size:var(--t-xs);margin-top:2px">fund-product scale; not comparable to company score</div></div><div class="badge"><div class="l">Fee / Leverage</div><div class="v">${p.expenseRatioPct==null?'—':finPct(p.expenseRatioPct,2)} · ${lev}</div><div class="note" style="font-size:var(--t-xs);margin-top:2px">${finEsc(p.objective||'—')}</div></div><div class="badge"><div class="l">Portfolio Weight</div><div class="v">${finPct(o.portfolioWeightPct,2)}</div><div class="note" style="font-size:var(--t-xs);margin-top:2px">${fmt(o.value)}</div></div></div>
+   <div class="note" style="line-height:1.75;margin-top:10px"><b>结构结论：</b>${finEsc(p.researchSummaryCn||o.reason)}</div>
+   ${(p.risksCn||[]).length?`<div style="margin-top:12px"><span class="cap">主要风险</span><ul style="line-height:1.65">${p.risksCn.map(x=>`<li>${finEsc(x)}</li>`).join('')}</ul></div>`:''}
+   ${(p.monitoringCn||[]).length?`<div style="margin-top:12px"><span class="cap">监控项</span><ul style="line-height:1.65">${p.monitoringCn.map(x=>`<li>${finEsc(x)}</li>`).join('')}</ul></div>`:''}
+   ${u?`<div class="note" style="margin-top:10px"><a href="${u}" target="_blank" rel="noopener noreferrer">查看官方产品资料</a></div>`:''}
   </div>`;
  }
  if(!r){
@@ -5425,6 +6405,7 @@ function financialStockDetailCard(s){
  }
  const m=r.metrics||{},e=r.earnings||{},c=r.components||{},tone=finTone(r.gate),scoreColor=finScoreColor(r.finalScore),riskColor=finRiskColor(r.nextEarningsRiskIndex);
  const top=[
+  ['Official Earnings',official&&official.score!=null?`<span style="color:${finScoreColor(official.score)}">${official.score.toFixed(1)}</span>`:'—',official?`${finEsc(official.period)} · ${finEsc(String(official.researchAsOf).slice(0,10))}`:'official dossier missing'],
   ['Lens Score',`<span style="color:${scoreColor}">${r.finalScore??'—'}</span>`,finEsc(r.gate)],
   ['Financial Status',r.financialStatusScore??'—',`profit ${c.profitability??'—'} · balance ${c.balanceSheet??'—'} · cash ${c.cashFlow??'—'}`],
   ['Earnings Record',r.earningsReportScore??'—',`EPS beat ${e.epsBeatRate==null?'—':finPct(e.epsBeatRate)} · rows ${e.rowsUsed??0}`],
@@ -5448,6 +6429,7 @@ function financialStockDetailCard(s){
    <div class="dh"><h2 class="t">财务状态<span class="t-en">FMP</span></h2><span class="chip" style="color:${tone};border-color:${chipBd(tone)}">${finEsc(r.gate)}</span><span class="nm">${finEsc(r.name||s.name)} · ${finEsc((D.asOfDate||D.generatedAt||'').slice(0,10)||'—')}</span></div>
    <div class="badges">${top.map(x=>`<div class="badge"><div class="l">${x[0]}</div><div class="v">${x[1]}</div><div class="note" style="font-size:var(--t-xs);margin-top:2px">${x[2]}</div></div>`).join('')}</div>
    ${reasons?`<div style="margin-top:12px;display:flex;gap:6px;flex-wrap:wrap">${reasons}</div>`:''}
+   ${official?`<div class="note" style="line-height:1.75;margin-top:12px"><b>官方财报研究：</b>${finEsc(official.company.headline||(official.company.thesis||{}).summary||'—')} <button type="button" class="chip" onclick="deepDiveOpen('${finEsc(official.company.companyId)}')" style="background:transparent;cursor:pointer;margin-left:6px">打开完整深研</button></div>`:''}
   </div>
   <div class="card">
    <div class="dh"><h2 class="t">财务拆解<span class="t-en">QUALITY</span></h2><span class="nm">盈利 · 资产负债 · 现金流 · 增长 · 估值合理性</span></div>
@@ -5458,6 +6440,116 @@ function financialStockDetailCard(s){
    <div class="scroll"><table><thead><tr><th class="l">Item</th><th>Value</th><th class="l">Context</th></tr></thead><tbody>${earningsRows}</tbody></table></div>
    <div class="note" style="margin-top:10px;line-height:1.6">Event-risk index is higher when earnings are close, valuation/financial quality is weak, or the name has higher beta. It flags review timing; it is not an earnings prediction.</div>
   </div>`;
+}
+// ---- 组合估值区间：第三方一致预期场景 + 基本面/技术面审阅层。
+// This surface deliberately keeps issuer facts, normalized screens, Yahoo
+// consensus, and mechanical zones separate. Fallback rows never receive
+// synthetic targets.
+let VALSEL=null;
+function valData(){return DATA.portfolioValuation||null;}
+function valRows(){const D=valData(),rows=D&&Array.isArray(D.securities)?D.securities:[];return rows.slice().sort((a,b)=>Number((b.position||{}).portfolioWeightPct||0)-Number((a.position||{}).portfolioWeightPct||0)||String(a.ticker||'').localeCompare(String(b.ticker||'')));}
+function valFind(ticker){const key=String(ticker||'').toUpperCase();return valRows().find(r=>String(r.ticker||'').toUpperCase()===key)||null;}
+function valScenario(r,which){return (r.scenarios||[]).find(x=>x&&x.case===which)||null;}
+function valMoney(value,currency){const n=Number(value);if(value==null||!Number.isFinite(n))return'—';const code=String(currency||'USD').toUpperCase(),number=Math.abs(n).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});return(n<0?'−':'')+(code==='USD'?'$'+number:number+' '+esc(code));}
+function valNumber(value,d=1){const n=Number(value);return value==null||!Number.isFinite(n)?'—':n.toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d});}
+function valSignedPct(value){const n=Number(value);return value==null||!Number.isFinite(n)?'—':`<span class="${cls(n)}">${n>=0?'+':'−'}${Math.abs(n).toFixed(1)}%</span>`;}
+function valZone(zone,currency){return zone&&zone.low!=null&&zone.high!=null?`${valMoney(zone.low,currency)} – ${valMoney(zone.high,currency)}`:'—';}
+function valMethodLabel(kind){return({'analyst-consensus':'一致预期场景','technical-only':'仅技术背景','NAV-only':'仅券商 NAV','unsupported':'不支持估值'}[kind]||kind||'—');}
+function valQualityLabel(level){return({high:'高',medium:'中',low:'低',insufficient:'不足'}[level]||level||'—');}
+function valTone(value){return({REVIEW_ONLY:'#E8B339',WATCH:'#6FA8DC',BLOCK:'#C985E8',high:'#6FA8DC',medium:'#E8B339',low:'#C99A3A',insufficient:'#B98CE0'}[value]||'#888D96');}
+function valChip(value){const c=valTone(value);return `<span class="chip" style="color:${c};border-color:${chipBd(c)}">${esc(value||'—')}</span>`;}
+function valHasTargets(r){return (r.method||{}).kind==='analyst-consensus'&&['bear','base','bull'].every(k=>{const x=valScenario(r,k);return x&&x.value!=null;});}
+function valTargetState(r){
+ if(!valHasTargets(r))return'<span class="chip" style="color:var(--mut);border-color:var(--line)">不显示目标价</span>';
+ const p=Number((r.spot||{}).value),buy=(r.zones||{}).buy||{},trim=(r.zones||{}).trim||{};
+ if(!Number.isFinite(p))return'<span class="chip" style="color:var(--mut);border-color:var(--line)">现价缺失</span>';
+ if(buy.low!=null&&p<Number(buy.low))return'<span class="chip" style="color:#C985E8;border-color:#C985E866">低于草案买入带 · 先查风险</span>';
+ if(buy.high!=null&&p<=Number(buy.high))return'<span class="chip" style="color:#6FA8DC;border-color:#6FA8DC66">位于草案买入带 · 待复核</span>';
+ if(trim.high!=null&&p>Number(trim.high))return'<span class="chip" style="color:#E8B339;border-color:var(--chip-bd-amber)">高于草案减仓带</span>';
+ if(trim.low!=null&&p>=Number(trim.low))return'<span class="chip" style="color:#E8B339;border-color:var(--chip-bd-amber)">位于草案减仓带</span>';
+ return'<span class="chip" style="color:#6FA8DC;border-color:#6FA8DC66">区间之间 · 观察</span>';
+}
+function valFactValue(f){const v=f&&f.value,u=f&&f.unit;let shown;if(v==null)shown='—';else if(typeof v==='number')shown=v.toLocaleString('en-US',{maximumFractionDigits:2});else shown=esc(v);return `${shown}${u?' '+esc(u):''}`;}
+function valDeepDiveCompany(r){const D=DATA.companyDeepDives||{},keys=[r.ticker,r.publicTicker].filter(Boolean).map(x=>String(x).toUpperCase());return (D.companies||[]).find(c=>[c.ticker,...(c.aliases||[])].some(x=>keys.includes(String(x||'').toUpperCase())))||null;}
+function valFutureDirectionBlock(r){
+ const c=valDeepDiveCompany(r);
+ if(!c)return `<div class="card"><div class="dh"><h2 class="t">未来方向与论点<span class="t-en">THESIS</span></h2><span class="chip" style="color:var(--mut);border-color:var(--line)">暂无公司深研</span></div><div class="note">没有关联的公司深研论点；本页不会用通用行业描述代替公司证据。</div></div>`;
+ const t=c.thesis||{},items=[['未来方向',t.summary||c.headline],['主要机会',t.keyOpportunity],['失效风险',t.keyRisk]];
+ return `<div class="card"><div class="dh"><h2 class="t">未来方向与论点<span class="t-en">THESIS</span></h2><span class="nm">${esc(c.ticker||r.ticker)} · ${esc(t.status||'research')} · confidence ${esc(t.confidence||'—')}</span></div><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px">${items.map((x,i)=>`<div style="padding:11px 12px;border:1px solid var(--hair);border-radius:var(--r-card);background:var(--bg2)"><div class="cap" style="color:${i===0?'var(--accent)':'var(--mut)'}">${x[0]}</div><div class="note" style="margin-top:6px;color:var(--txt);line-height:1.7">${esc(x[1]||'—')}</div></div>`).join('')}</div><div style="margin-top:10px"><button type="button" class="chip" data-deepdive-id="${esc(c.companyId)}" onclick="deepDiveOpen(this.dataset.deepdiveId)" style="background:transparent;cursor:pointer">进入公司深研 →</button></div><div class="note" style="margin-top:9px;line-height:1.65"><b>来源分离：</b>这些是 companyDeepDives 的定性论点，帮助复核未来发展方向；它们<b>没有参与</b> Yahoo low / median / high 目标价或机械买卖带计算。</div></div>`;
+}
+function valOfficialBlock(r){
+ const o=r.officialFacts||{},facts=Array.isArray(o.facts)?o.facts:[];
+ if(!o.available)return `<div class="card"><div class="dh"><h2 class="t">官方财报事实<span class="t-en">ISSUER FACTS</span></h2><span class="chip" style="color:var(--mut);border-color:var(--line)">暂无关联快照</span></div><div class="note">没有把官方财报事实关联到这只证券；本页不会用一致预期填补“官方事实”。</div></div>`;
+ const rows=facts.map(f=>`<tr><td class="l">${esc(f.label||'—')}</td><td>${valFactValue(f)}</td></tr>`).join('');
+ return `<div class="card"><div class="dh"><h2 class="t">官方财报事实<span class="t-en">ISSUER FACTS</span></h2><span class="nm">${esc(o.latestReportedLabel||o.latestReportedPeriod||'—')} · research ${esc(String(o.researchAsOf||'—').slice(0,10))}</span></div>${rows?`<div class="scroll"><table><thead><tr><th class="l">指标</th><th>报告值</th></tr></thead><tbody>${rows}</tbody></table></div>`:'<div class="note">已关联官方研究，但本期没有可展示的数值事实。</div>'}<div class="note" style="margin-top:8px">issuer-reported facts · 不是分析师预测</div></div>`;
+}
+function valFinancialBlock(r){
+ const f=r.financialScreen||{};
+ if(!f.available)return `<div class="card"><div class="dh"><h2 class="t">基本面筛查<span class="t-en">FUNDAMENTALS</span></h2><span class="chip" style="color:var(--mut);border-color:var(--line)">N/A</span></div><div class="note">没有可用的标准化公司财务筛查；基金、私募或特殊证券不套用公司财务分。</div></div>`;
+ const c=f.components||{},vm=f.valuationMetrics||{},components=[['盈利',c.profitability],['资产负债',c.balanceSheet],['现金流',c.cashFlow],['增长',c.growth],['估值',c.valuation],['数据可信度',c.dataConfidence]].map(x=>`<tr><td class="l">${x[0]}</td><td>${valNumber(x[1],1)}</td></tr>`).join('');
+ const metrics=[['P/E TTM',vm.priceToEarningsTTM,false],['EV/EBITDA TTM',vm.evToEBITDATTM,false],['P/S TTM',vm.priceToSalesTTM,false],['P/FCF TTM',vm.priceToFreeCashFlowTTM,false],['FCF Yield TTM',vm.freeCashFlowYieldTTM,true],['PEG TTM',vm.pegRatioTTM,false]].map(x=>`<tr><td class="l">${x[0]}</td><td>${x[2]?(vm.freeCashFlowYieldTTM==null?'—':valNumber(Number(vm.freeCashFlowYieldTTM)*100,1)+'%'):valNumber(x[1],2)}</td></tr>`).join('');
+ return `<div class="card"><div class="dh"><h2 class="t">基本面筛查<span class="t-en">FUNDAMENTALS</span></h2><span class="nm">as of ${esc(f.asOf||'—')} · ${valChip(f.gate)}</span></div><div class="badges"><div class="badge"><div class="l">综合筛查</div><div class="v">${valNumber(f.finalScore,1)}</div></div><div class="badge"><div class="l">财务状态</div><div class="v">${valNumber(f.financialStatusScore,1)}</div></div><div class="badge"><div class="l">数据可信度</div><div class="v">${valNumber(f.dataConfidenceScore,1)}</div></div></div><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:12px"><div class="scroll"><table><thead><tr><th class="l">分项</th><th>分数</th></tr></thead><tbody>${components}</tbody></table></div><div class="scroll"><table><thead><tr><th class="l">估值指标</th><th>数值</th></tr></thead><tbody>${metrics}</tbody></table></div></div><div class="note" style="margin-top:8px">标准化筛查是背景证据，不是目标价模型。</div></div>`;
+}
+function valTechnicalBlock(r){
+ const t=r.technicals||{},range=t.range52Week||{},spot=r.spot||{},tech=[['Spot',valMoney(spot.value,spot.currency)],['Last close',valMoney(t.lastClose,spot.currency)],['EMA21',valMoney(t.ema21,spot.currency)],['EMA50',valMoney(t.ema50,spot.currency)],['EMA200',valMoney(t.ema200,spot.currency)],['ATR14',valMoney(t.atr14,spot.currency)],['52周区间',range.low==null||range.high==null?'—':`${valMoney(range.low,spot.currency)} – ${valMoney(range.high,spot.currency)}`],['数据日期',esc(t.asOf||'—')]];
+ return `<div class="card"><div class="dh"><h2 class="t">价格与技术背景<span class="t-en">TECHNICALS</span></h2><span class="nm">EMA 用收盘缓存 · ATR 仅在 OHLC 足够时发布</span></div><div class="badges">${tech.map(x=>`<div class="badge"><div class="l">${x[0]}</div><div class="v">${x[1]}</div></div>`).join('')}</div><div class="note">52 周样本：${range.observationCount??0} · ${esc(range.status||'unavailable')}；ATR：${esc(t.atr14Status||'unavailable')}。技术背景不替代基本面公允价值。</div></div>`;
+}
+function valScenarioBlock(r){
+ const spot=r.spot||{},q=r.dataQuality||{},est=r.analystEstimates||{},method=r.method||{};
+ if(!valHasTargets(r))return `<div class="card"><div class="dh"><h2 class="t">估值场景与区间<span class="t-en">NO TARGET</span></h2>${valTargetState(r)}</div><div role="status" class="note" style="padding:10px 12px;border-left:3px solid var(--mut);background:var(--bg2);line-height:1.7"><b>${esc(valMethodLabel(method.kind))}：</b>该 fallback 方法明确不显示 Bear / Base / Bull 目标价，也不发布估值推导的买入或减仓区间，避免把技术位、基金 NAV 或身份不明的价格冒充公允价值。</div><div class="note" style="margin-top:9px">${esc(method.reason||'')}</div></div>`;
+ const scenarios=['bear','base','bull'].map(k=>valScenario(r,k)),buy=(r.zones||{}).buy||{},trim=(r.zones||{}).trim||{};
+ return `<div class="card"><div class="dh"><h2 class="t">估值场景与区间<span class="t-en">DRAFT RANGE</span></h2>${valTargetState(r)}</div><div class="badges">${scenarios.map(s=>`<div class="badge"><div class="l">${esc((s.label||s.case||'').toUpperCase())}</div><div class="v">${valMoney(s.value,s.currency||spot.currency)}</div><div class="note" style="font-size:var(--t-xs);margin-top:2px">vs spot ${valSignedPct(s.upsideFromSpotPct)}</div></div>`).join('')}<div class="badge"><div class="l">草案买入带</div><div class="v">${valZone(buy,spot.currency)}</div><div class="note" style="font-size:var(--t-xs);margin-top:2px">Base 折让 ${valNumber(buy.marginOfSafetyPct,0)}%</div></div><div class="badge"><div class="l">草案减仓带</div><div class="v">${valZone(trim,spot.currency)}</div><div class="note" style="font-size:var(--t-xs);margin-top:2px">Base → Bull 折让 10%</div></div></div><div class="note" style="line-height:1.7"><b>来源：</b>${esc(est.source||'Yahoo Finance analyst_price_targets')} · ${est.coverage??'—'} 位分析师 · provider target vintage 未披露。<br><b>买入带：</b>${esc(buy.rationale||'—')}<br><b>减仓带：</b>${esc(trim.rationale||'—')}</div><details style="margin-top:10px"><summary>查看 Bear / Base / Bull 推导说明</summary><ul style="line-height:1.65;color:var(--mut)">${scenarios.map(s=>`<li><b>${esc(s.label||s.case)}</b> · ${esc(s.rationale||'—')}</li>`).join('')}</ul></details><div class="note" style="margin-top:8px">质量 ${valQualityLabel(q.level)} · 一致预期只用作 12–18 个月情景锚，不是内部 DCF 或承诺回报。</div></div>`;
+}
+function valuationQuarter(r){
+ const reports=DATA.companyDeepDives?.portfolioReports;
+ const row=reports?.companies?.find(x=>x.ticker===r.ticker);
+ return row?`<details class="val-compare"><summary>最新季度财报<span>${esc(row.periodEnd||'期间未披露')}</span></summary><div class="val-rows">${reportMetrics(row)}</div></details>`:'';
+}
+function portfolioValuationDetail(r){
+ const p=r.position||{},m=r.method||{},q=r.dataQuality||{},s=r.spot||{},qualityReasons=(q.reasons||[]).map(x=>`<li>${esc(x)}</li>`).join(''),limits=(r.limitations||[]).map(x=>`<li>${esc(x)}</li>`).join('');
+ return `<div id="valuation-detail" class="card" style="border-left:3px solid ${valTone(r.gate)}"><div class="dh"><h2 class="t">${esc(r.ticker)} · ${esc(r.name||'')}<span class="t-en">VALUATION DETAIL</span></h2>${valChip(r.gate)}<span class="nm">${esc(valMethodLabel(m.kind))} · ${esc(s.asOf||'—')}</span></div>${valuationRange(r)}<div class="badges"><div class="badge"><div class="l">Spot</div><div class="v">${valMoney(s.value,s.currency)}</div><div class="note">${esc(s.source||'—')}</div></div><div class="badge"><div class="l">仓位</div><div class="v">${valNumber(p.portfolioWeightPct,2)}%</div><div class="note">${valMoney(p.marketValue,'USD')} · ${valNumber(p.shares,3)} 股</div></div><div class="badge"><div class="l">方法</div><div class="v">${esc(valMethodLabel(m.kind))}</div><div class="note">${esc(m.horizon||'12-18 months')}</div></div><div class="badge"><div class="l">数据质量</div><div class="v" style="color:${valTone(q.level)}">${esc(valQualityLabel(q.level))}</div><div class="note">analysts ${q.analystCoverage??'—'} · fundamental ${q.fundamentalDataConfidenceScore??'—'}</div></div></div><div class="note" style="line-height:1.7"><b>方法边界：</b>${esc(m.reason||'—')}</div>${qualityReasons?`<details style="margin-top:8px"><summary>数据质量依据</summary><ul style="line-height:1.65;color:var(--mut)">${qualityReasons}</ul></details>`:''}</div>${valScenarioBlock(r)}${valuationQuarter(r)}${valFutureDirectionBlock(r)}${valOfficialBlock(r)}${valFinancialBlock(r)}${valTechnicalBlock(r)}<div class="card"><div class="dh"><h2 class="t">限制与复核项<span class="t-en">LIMITATIONS</span></h2></div>${limits?`<ul style="line-height:1.7;color:var(--mut)">${limits}</ul>`:'<div class="note">没有额外限制记录。</div>'}<div class="note" style="margin-top:8px"><b>任何草案区间都必须再检查：</b>论点、催化剂、流动性、税务、仓位集中度和期权敞口。</div></div>`;
+}
+function valuationSelect(ticker){
+ const r=valFind(ticker),panel=document.querySelector('#right .seg[data-seg="valuation"]');
+ if(!r||!panel)return;
+ const picker=panel.querySelector('#valuation-picker'),detail=panel.querySelector('#valuation-selection');
+ if(!picker||!detail)return;
+ const fromComparison=panel.querySelector('#valuation-comparison')?.contains(document.activeElement);
+ VALSEL=r.ticker;picker.value=r.ticker;
+ detail.innerHTML=portfolioValuationDetail(r);fixThScope(detail);
+ const previous=panel.querySelectorAll('[data-val-ticker][aria-current="true"]');
+ previous.forEach(row=>row.removeAttribute('aria-current'));
+ panel.querySelectorAll('[data-val-ticker]').forEach(row=>{if(row.dataset.valTicker===r.ticker)row.setAttribute('aria-current','true');});
+ if(fromComparison){detail.tabIndex=-1;detail.focus({preventScroll:true});detail.scrollIntoView({block:'start',behavior:PRM?'instant':'smooth'});}
+}
+function valuationRange(r){
+ if(!valHasTargets(r))return '';
+ const spot=r.spot||{},cases=['bear','base','bull'].map(k=>valScenario(r,k));
+ if(!Number.isFinite(spot.value)||cases.some(s=>!Number.isFinite(s.value)||s.currency!==spot.currency))return '';
+ const values=cases.map(s=>s.value),lo=Math.min(...values,spot.value),hi=Math.max(...values,spot.value);
+ if(hi<=lo)return '';
+ const pos=value=>(3+94*(value-lo)/(hi-lo)).toFixed(2)+'%';
+ return `<figure class="val-range"><figcaption><b>现价与分析师预期</b><span><i class="range-dot"></i> 现价 <strong>${valMoney(spot.value,spot.currency)}</strong></span></figcaption><div class="range-track" aria-hidden="true"><div class="range-band" style="left:${pos(values[0])};right:calc(100% - ${pos(values[2])})"></div>${values.map(v=>`<i class="range-tick" style="left:${pos(v)}"></i>`).join('')}<i class="range-spot" style="left:${pos(spot.value)}"></i></div><dl class="range-values">${cases.map((s,i)=>`<div><dt>${['低预期','中位预期','高预期'][i]}</dt><dd>${valMoney(s.value,s.currency)}</dd></div>`).join('')}</dl></figure>`;
+}
+function fillValComparison(el){
+ if(!el.open||el.dataset.ready)return;
+ const slot=el.querySelector('.val-rows');
+ slot.innerHTML=valuationRowsMarkup(valRows(),valFind(VALSEL));
+ el.dataset.ready='true';fixThScope(slot);
+}
+
+function portfolioValuationCard(){
+ const D=valData();
+ if(!D||!Array.isArray(D.securities))return `<div class="card t1"><div class="dh"><h2 class="t">估值区间<span class="t-en">VALUATION</span></h2><span class="chip" style="color:#C985E8;border-color:#C985E866">不可用</span></div><div class="note" style="line-height:1.8">估值产物缺失、过期或校验失败，因此不展示任何目标价。刷新 <b>output/portfolio_valuation.json</b> 后重新生成 tracker；其他页面仍可使用。</div></div>`;
+ const rows=valRows(),cov=D.coverage||{},counts=cov.methodCounts||{},selected=valFind(VALSEL)||rows.find(valHasTargets)||rows[0]||null;if(selected)VALSEL=selected.ticker;
+ const options=rows.map(r=>`<option value="${esc(r.ticker)}" ${r===selected?'selected':''}>${esc(r.ticker)} · ${esc(r.name||'')}</option>`).join('');
+ return `<section class="card val-intro"><div class="research-heading"><div><h2>持仓估值</h2><p>价格快照 ${esc(D.priceAsOf||'—')} · 12–18 个月分析师情景</p></div><label for="valuation-picker">查看持仓<select id="valuation-picker" class="dd-select" onchange="valuationSelect(this.value)">${options}</select></label></div><div class="badges"><div class="badge"><div class="l">覆盖持仓</div><div class="v">${cov.includedCount??rows.length} / ${cov.heldNonOptionCount??rows.length}</div><div class="note">${valNumber(cov.coveragePct,1)}% · 不含期权腿</div></div><div class="badge"><div class="l">一致预期场景</div><div class="v">${cov.analystScenarioCount??0}</div><div class="note">公司覆盖 ${valNumber(cov.analystScenarioCoveragePct,1)}%</div></div><div class="badge"><div class="l">Fallback</div><div class="v">${(counts['technical-only']||0)+(counts['NAV-only']||0)+(counts.unsupported||0)}</div><div class="note">技术 ${counts['technical-only']||0} · NAV ${counts['NAV-only']||0} · 不支持 ${counts.unsupported||0}</div></div></div><details class="val-disclosure"><summary>估值方法与使用限制</summary><b>研究草案（research-only / non-decision-grade）· 12–18 个月。</b>Bear / Base / Bull 是 <b>Yahoo 第三方分析师 low / median / high 一致预期</b>的直接情景锚；它们<b>不等于内部公允价值</b>，也不是公司指引。买入带和减仓带只是透明机械推导，必须人工复核。fallback 行不会显示目标价。</details></section><details class="val-compare" id="valuation-comparison" ontoggle="fillValComparison(this)"><summary>比较全部持仓<span>${rows.length} 项 · 按仓位排序</span></summary><div class="val-rows"></div></details><div id="valuation-selection">${selected?portfolioValuationDetail(selected):''}</div>`;
+}
+function valuationRowsMarkup(rows,selected){
+ const table=rows.map(r=>{const spot=r.spot||{},q=r.dataQuality||{},m=r.method||{},bear=valScenario(r,'bear'),base=valScenario(r,'base'),bull=valScenario(r,'bull'),targets=valHasTargets(r),active=selected&&selected.ticker===r.ticker;
+  return `<tr style="cursor:pointer" ${active?'aria-current="true"':''} tabindex="0" data-val-ticker="${esc(r.ticker)}" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.click();}" onclick="valuationSelect(this.dataset.valTicker)"><td class="l"><b>${esc(r.ticker)}</b><br><span class="note">${esc(r.name||'')}</span></td><td>${valMoney(spot.value,spot.currency)}<br><span class="note">${esc(spot.asOf||'—')}</span></td><td class="l">${esc(valMethodLabel(m.kind))}<br><span class="note">质量 ${esc(valQualityLabel(q.level))} · n=${q.analystCoverage??'—'}</span>${targets?'':`<br>${valTargetState(r)}`}</td><td>${targets?valMoney(bear.value,bear.currency):'—'}</td><td>${targets?valMoney(base.value,base.currency):'—'}</td><td>${targets?valMoney(bull.value,bull.currency):'—'}</td><td>${targets?valZone((r.zones||{}).buy,spot.currency):'—'}</td><td>${targets?valZone((r.zones||{}).trim,spot.currency):'—'}</td><td>${targets?valSignedPct(base.upsideFromSpotPct):'—'}</td><td>${valChip(r.gate)}</td></tr>`;}).join('');
+ const mobile=rows.map(r=>{const spot=r.spot||{},m=r.method||{},q=r.dataQuality||{},base=valScenario(r,'base'),targets=valHasTargets(r);return `<div class="smc" role="button" tabindex="0" ${selected?.ticker===r.ticker?'aria-current="true"':''} data-val-ticker="${esc(r.ticker)}" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.click();}" onclick="valuationSelect(this.dataset.valTicker)"><div class="smc-top"><b class="smc-sym">${esc(r.ticker)}</b><span class="smc-state">${valMoney(spot.value,spot.currency)} · ${esc(valMethodLabel(m.kind))}</span><span class="smc-pnl" style="color:${valTone(r.gate)}">${esc(r.gate||'—')}</span></div><div class="smc-mid">质量 ${esc(valQualityLabel(q.level))}${targets?` · Bear ${valMoney(valScenario(r,'bear').value,spot.currency)} · Base ${valMoney(base.value,spot.currency)} · Bull ${valMoney(valScenario(r,'bull').value,spot.currency)}`:' · Bear / Base / Bull：不显示目标价'}</div><div class="smc-bias">${targets?`<span class="chip">草案买入 ${valZone((r.zones||{}).buy,spot.currency)}</span><span class="chip">草案减仓 ${valZone((r.zones||{}).trim,spot.currency)}</span><span class="chip">Base ${valSignedPct(base.upsideFromSpotPct)}</span>`:valTargetState(r)}</div></div>`;}).join('');
+ return `<div class="scroll score-tablewrap"><table><thead><tr><th class="l">标的</th><th>Spot</th><th class="l">方法 / 质量</th><th>Bear</th><th>Base</th><th>Bull</th><th>草案买入带</th><th>草案减仓带</th><th>Base upside</th><th>Gate</th></tr></thead><tbody>${table}</tbody></table></div><div class="score-cards" aria-label="估值区间手机版卡片">${mobile}</div><div class="note" style="margin-top:9px">共 ${rows.length} 行；fallback 的 “—” 是有意留空，不是零美元目标价。</div>`;
 }
 function aiqTone(g){return {ALLOW_PLAN:'#4FB286',ALLOW_DD:'#72C49B',ALLOW:'#4FB286',WATCH:'#E8B339',WATCH_RESET:'#D59C3D',PORTFOLIO_BLOCK:'#C985E8',BLOCK:'#E5707A',DATA_REVIEW:'#6FA8DC'}[g]||'#888D96';}
 function aiqScoreColor(v){return v>=86?'#4FB286':(v>=76?'#E8B339':'#E5707A');}
@@ -5592,7 +6684,9 @@ function aicsCompanyHtml(r){
  ].map(x=>`<tr><td class="l">${x[0]}</td><td style="color:${aicsScoreColor(x[1])}">${x[1]??'—'}</td></tr>`).join('');
  const edges=[...edgeIn.map(e=>`<tr><td class="l">${esc(e.sourceName)} → ${esc(e.targetName)}</td><td>${e.edgeWeight}</td><td>${e.sourceConfidence}%</td></tr>`),...edgeOut.map(e=>`<tr><td class="l">${esc(e.sourceName)} → ${esc(e.targetName)}</td><td>${e.edgeWeight}</td><td>${e.sourceConfidence}%</td></tr>`)].join('');
  const reasons=(r.gateReasons||[]).map(x=>`<li><b>${esc(x.rule||'reason')}:</b> ${esc(x.detail||'')}</li>`).join('');
+ const deepDive=deepDiveMatch(r.companyId)||deepDiveMatch(r.ticker),deepDiveAction=deepDive?`<button type="button" class="dd-action" data-deepdive-id="${esc(deepDive.companyId)}" onclick="deepDiveOpen(this.dataset.deepdiveId)">打开公司深研 →</button>`:'';
  return `<div class="dh"><h2 class="t">${esc(r.ticker)}<span class="t-en">${esc(r.name||'')}</span></h2><span class="nm">${esc(r.valueChainRole||'')} · ${esc(r.peerGroup||'')}</span></div>
+  ${deepDiveAction?`<div style="display:flex;justify-content:flex-end;margin:-2px 0 8px">${deepDiveAction}</div>`:''}
   <div class="badges">
    <div class="badge"><div class="l">Final</div><div class="v" style="color:${aicsScoreColor(r.finalInvestmentScore)}">${r.finalInvestmentScore}</div></div>
    <div class="badge"><div class="l">Gate</div><div class="v">${aicsGateChip(r.gate)}</div></div>
@@ -5733,10 +6827,16 @@ function aicsToolTab(){
   ['Portfolio AICS',`${overlay.totalAicsWeightPct??0}%`,overlay.concentrationWarning?'concentration warning':'current overlap'],
   ['Graph Edges',(D.relationshipEdges||[]).length,'weighted supply-chain links'],
   ['Alerts',alerts.length,'score, risk, data-quality flags'],
-  ['History Validation',hist0.status||'not available',`${hist0.snapshotCount||0} snapshots · ${hist0.evaluatedPairs||0} pairs · ${hist0.historySpanDays||0} days`],
   ['Decision Grade',D.decisionGrade===true?'YES':(D.decisionGrade===false?'NO':'not declared'),D.decisionGrade===false?(D.decisionGradeReason||'not decision grade'):'still not a trade instruction'],
  ].map(x=>`<div class="badge"><div class="l">${esc(x[0])}</div><div class="v">${esc(x[1])}</div><div class="note" style="font-size:var(--t-xs);margin-top:2px">${esc(x[2])}</div></div>`).join('');
- const histNotice=hist0.status==='insufficient_history'?`<div role="status" class="note" style="margin:10px 0;padding:9px 11px;border-left:3px solid var(--accent);background:rgba(232,179,57,.07);line-height:1.65"><b>历史验证不足：${hist0.snapshotCount||0} 个快照 · ${hist0.evaluatedPairs||0} 个可评估区间 · ${hist0.historySpanDays||0} 天。</b> CAGR、回撤、Sharpe、Sortino 和命中率必须保持空值；当前静态横截面结果不构成样本外验证。</div>`:'';
+ const outcomes=back0.outcomeBackfill||{},marks=outcomes.signals||[],need=hist0.minimumEvaluatedPairs??12,got=hist0.evaluatedPairs??0;
+ const markStatus={complete:'已完成',pending_exit:'等待到期',pending_entry:'等待入场',missing_exit_marks:'到期价格不全',missing_entry_marks:'入场价格不全',incomplete_selection:'入选数据不全'};
+ const markRows=marks.slice().reverse().map(m=>`<tr><th class="l" scope="row">${esc(m.signalDate)}</th><td class="l">${(m.members||[]).map(esc).join(' · ')}</td><td>${esc(m.entryDate||'—')}</td><td>${mlValue(m.returns?.['5'],2,'%')}</td><td>${mlValue(m.returns?.['21'],2,'%')}</td><td>${esc(markStatus[m.status]||'待核实')}</td></tr>`).join('');
+ const remaining=Math.max(0,need-got),enough=hist0.statisticalMetricsAvailable===true;
+ const histNotice=`<section class="aics-evidence" aria-label="历史验证"><div class="dh"><strong>${enough?'历史验证已达标':'历史验证不足'} · ${got} / ${need} 个可评估区间</strong><span class="nm">${hist0.snapshotCount||0} 个已保存排名 · ${hist0.historySpanDays||0} / ${hist0.minimumHistoryDays??90} 天</span></div>
+ <progress aria-label="可评估区间" value="${Math.min(got,need)}" max="${need}">${got} / ${need}</progress>
+ <div class="note">${remaining?'还需 '+remaining+' 个具备信号、入场及退出记录的区间。':(enough?'统计指标已开放。':'仍需满足连续覆盖和时间跨度要求。')} 已补录的价格用于跟踪历史排名的后续表现。未保存排名的日期保留为空。</div>
+ <details><summary>查看已保存排名的 5 日与 21 日表现</summary><p class="note">价格截至 ${esc(outcomes.asOf||'—')} · ${outcomes.priceSessionCount||0} 个美国交易日。入场取发布后五个美股交易日内首次全篮子具备美元收盘价的日期。等权毛收益，窗口可重叠。</p><div class="scroll"><table><thead><tr><th class="l">信号日期</th><th class="l">当时入选前五</th><th>入场日期</th><th>5 日</th><th>21 日</th><th>状态</th></tr></thead><tbody>${markRows||'<tr><td colspan="6">暂无可核实的收益记录</td></tr>'}</tbody></table></div></details></section>`;
  const gradeNotice=D.decisionGrade===false?`<div role="alert" class="note" style="margin:10px 0;padding:9px 11px;border-left:3px solid var(--red);background:rgba(229,112,122,.07);line-height:1.65"><b>AICS 尚未达决策级。</b>${esc(D.decisionGradeReason||'当前只能用于研究队列和证据审计，不能当作买卖信号。')}</div>`:'';
 	 const sortedRows=aicsScoreboardSortRows(rows,'final');
 	 const tableRows=aicsScoreboardRowsHtml(sortedRows);
@@ -5778,6 +6878,150 @@ function aicsToolTab(){
  ${foldCard('Scenario Lab','custom assumptions + preset cases',aicsScenarioControlHtml(),0,(D.scenarioModel&&D.scenarioModel.controls||[]).length+' controls')}
  ${foldCard('Alert Center','score / risk / valuation / flow / edge / data',`<div class="scroll" id="aics-alerts"><table><thead><tr><th class="l">Type</th><th class="l">Severity</th><th class="l">Ticker</th><th class="l">Alert</th><th class="l">Detail</th></tr></thead><tbody>${alertRows}</tbody></table></div>`,0,alerts.length+' alerts')}
 	 ${foldCard('Backtest / Model Audit','static baskets + history-backed validation state',`<div id="aics-backtest" class="note" style="line-height:1.7"><b>Static status:</b> ${esc(back.status||'—')} · ${esc(back.method||back.note||'')}</div><div class="scroll" style="margin-top:10px"><table><thead><tr><th class="l">Static basket</th><th>1M</th><th>3M</th><th>6M</th><th>1Y</th></tr></thead><tbody>${backRows||'<tr><td class="l">No backtest rows</td><td>—</td><td>—</td><td>—</td><td>—</td></tr>'}</tbody></table></div><div class="note" style="line-height:1.7;margin-top:10px"><b>History validation:</b> ${esc(hist.status||'—')} · ${hist.snapshotCount??0} snapshots · ${hist.evaluatedPairs??0} evaluated pairs · ${hist.historySpanDays??0} days · cost ${(hist.rules||{}).transactionCostBps??0} bps. ${esc(hist.method||'')}${hist.statisticsNote?'<br><b>Guardrail:</b> '+esc(hist.statisticsNote):''}</div><div class="scroll" style="margin-top:10px"><table><thead><tr><th class="l">History basket</th><th>Rebalances</th><th>Net return</th><th>Excess</th><th>CAGR / drawdown</th><th>Sharpe / Sortino</th></tr></thead><tbody>${histRows||'<tr><td class="l">Need at least two price-bearing AICS history snapshots</td><td>0</td><td>—</td><td>—</td><td>—</td><td>—</td></tr>'}</tbody></table></div><div class="scroll" style="margin-top:10px"><table><thead><tr><th class="l">Calendar mode</th><th>Status</th><th>Net return</th><th>Excess</th><th>CAGR / drawdown</th></tr></thead><tbody>${calRows||'<tr><td class="l">Monthly / quarterly</td><td>not enough snapshots</td><td>—</td><td>—</td><td>—</td></tr>'}</tbody></table></div><div class="scroll" style="margin-top:10px"><table><thead><tr><th class="l">Model item</th><th>Value</th></tr></thead><tbody>${modelRows}</tbody></table></div><div class="note" style="margin-top:8px">${esc(back.note||'')}</div>`,0,esc(model.aicsModelVersion||'v—'))}`;
+}
+let DDSEL='';
+function ddData(){return DATA.companyDeepDives||null;}
+function ddCompanies(){const D=ddData();return D&&Array.isArray(D.companies)?D.companies:[];}
+function deepDiveMatch(id){
+ const needle=String(id||'').toUpperCase();
+ return ddCompanies().find(c=>[c.companyId,c.ticker,...(c.aliases||[])].some(v=>String(v||'').toUpperCase()===needle))||null;
+}
+function ddCurrent(){return deepDiveMatch(DDSEL)||ddCompanies()[0]||null;}
+function ddArr(v){return Array.isArray(v)?v:(v==null||v===''?[]:[v]);}
+function ddText(v){if(v==null||v==='')return'—';if(typeof v==='object')return JSON.stringify(v);return String(v);}
+function ddValue(value,unit){
+ const raw=typeof value==='number'&&Number.isFinite(value)?value.toLocaleString('en-US',{maximumFractionDigits:2}):ddText(value);
+ const u=String(unit||''),ul=u.toLowerCase();
+ if(typeof value==='string'&&/[%€$£¥]/.test(value))return esc(raw);
+ if(ul==='percent')return `${esc(raw)}<span class="note">%</span>`;
+ if(ul==='eur million')return `<span class="note">€</span>${esc(raw)}<span class="note">m</span>`;
+ if(ul==='eur')return `<span class="note">€</span>${esc(raw)}`;
+ return `${esc(raw)}${u?` <span class="note">${esc(u)}</span>`:''}`;
+}
+function ddEvidenceRefs(ids){return ddArr(ids).map(id=>`<span class="dd-ref">${esc(id)}</span>`).join(' ');}
+function ddBullets(items,empty){
+ const rows=ddArr(items).filter(x=>x!=null&&x!=='');
+ return rows.length?`<ul>${rows.map(x=>`<li>${esc(ddText(x))}</li>`).join('')}</ul>`:`<div class="note">${esc(empty||'待补充')}</div>`;
+}
+function ddStatusTone(status){
+ const s=String(status||'').toLowerCase();
+ if(/support|upgrade|strong|active/.test(s))return'var(--green)';
+ if(/break|invalid|reject|down|risk/.test(s))return'var(--red)';
+ return'var(--accent)';
+}
+function ddFreshness(c){
+ const a=ageDays(c&&c.researchAsOf),days=a==null?null:Math.floor(a),tone=days==null?'var(--red)':(days<=14?'var(--green)':(days<=45?'var(--accent)':'var(--red)'));
+ return {label:days==null?'无可用日期':(days===0?'今日更新':days+' 天前'),tone};
+}
+function ddLiveOverlay(c){
+ const keys=[c.ticker,...(c.aliases||[])].map(x=>String(x||'').toUpperCase()),stock=(DATA.stocks||[]).find(x=>keys.includes(String(x.sym||'').toUpperCase())),total=Number((DATA.summary||{}).marketValue||0);
+ const held=!!(stock&&stock.held),weight=held&&total>0?Number(stock.value||0)/total*100:null;
+ const A=DATA.aics||{},aics=(A.scores||[]).find(x=>x.companyId===c.companyId||keys.includes(String(x.ticker||'').toUpperCase())),overlap=(A.portfolioOverlay||{}).totalAicsWeightPct;
+ const F=DATA.financialStatus||{},fin=(F.scores||[]).find(x=>keys.includes(String(x.ticker||'').toUpperCase())),metrics=(fin||{}).metrics||{};
+ const px=stock&&stock.curPrice!=null?'$'+Number(stock.curPrice).toLocaleString('en-US',{maximumFractionDigits:2}):'—';
+ const pnl=stock&&stock.unrealPct!=null?Number(stock.unrealPct).toFixed(1)+'%':'—';
+ const pe=metrics.priceToEarningsTTM!=null?Number(metrics.priceToEarningsTTM).toFixed(1)+'×':'—';
+ const fcf=metrics.freeCashFlowYieldTTM!=null?(Number(metrics.freeCashFlowYieldTTM)*100).toFixed(2)+'%':'—';
+ return `<div class="dd-overlay" aria-label="实时组合叠加">
+  <div><div class="k">持仓权重</div><div class="v">${weight==null?'未持有':weight.toFixed(2)+'%'}</div><div class="m">${held?esc(stock.shares)+' shares · $'+Number(stock.value||0).toLocaleString('en-US',{maximumFractionDigits:0}):'来自当前组合'}</div></div>
+  <div><div class="k">价格 / 未实现</div><div class="v">${esc(px)} · <span class="${stock&&stock.unrealPct>=0?'pos':'neg'}">${esc(pnl)}</span></div><div class="m">${esc((DATA.summary||{}).priceAsOf||'—')} close</div></div>
+  <div><div class="k">AICS 重叠</div><div class="v">${overlap==null?'—':Number(overlap).toFixed(1)+'%'}</div><div class="m">${esc(aics&&aics.gate||'无匹配闸门')} · 同一 AI capex 链</div></div>
+  <div><div class="k">估值快照</div><div class="v">P/E ${esc(pe)}</div><div class="m">FCF yield ${esc(fcf)}</div></div>
+  <div><div class="k">财务闸门</div><div class="v">${esc(fin&&fin.gate||'—')}</div><div class="m">${esc((F.asOfDate||F.portfolioAsOf||'—'))}</div></div>
+ </div>`;
+}
+function ddSnapshotComparison(c){
+ const snaps=c.financialSnapshots||[];
+ if(!snaps.length)return'<div class="note">暂无财务快照。</div>';
+ const q1=snaps.find(x=>/q1/i.test((x.period||'')+' '+(x.label||''))),q2=snaps.find(x=>/q2/i.test((x.period||'')+' '+(x.label||''))),pair=q1&&q2?[q1,q2]:snaps.slice(-2);
+ const metricCards=snaps.map(s=>`<section class="dd-snapshot"><h3>${esc(s.label||s.period||'财务快照')}</h3><dl>${(s.metrics||[]).map(m=>`<dt>${esc(m.label||m.id)}</dt><dd>${ddValue(m.value,m.unit)}</dd>`).join('')}</dl><div style="margin-top:8px">${ddEvidenceRefs(s.evidenceIds)}</div></section>`).join('');
+ let compare='';
+ if(pair.length===2){
+  const [a,b]=pair,all=[...(a.metrics||[]),...(b.metrics||[])],labels=[];all.forEach(m=>{const label=m.label||m.id;if(!labels.includes(label))labels.push(label);});
+  const rows=labels.map(label=>{const am=(a.metrics||[]).find(m=>(m.label||m.id)===label),bm=(b.metrics||[]).find(m=>(m.label||m.id)===label),m=bm||am||{};return `<tr><td class="l">${esc(m.label||label)}</td><td>${am?ddValue(am.value,am.unit):'—'}</td><td>${bm?ddValue(bm.value,bm.unit):'—'}</td></tr>`;}).join('');
+  compare=`<div class="scroll" style="margin-top:12px"><table><thead><tr><th class="l">KPI</th><th>${esc(a.label||a.period||'前期')}</th><th>${esc(b.label||b.period||'当期')}</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+ }
+ return compare+`<div class="dd-snapshot-grid">${metricCards}</div>`;
+}
+function ddGuidance(c){
+ const execution=(c.kpis||[]).filter(k=>/(h1|h2|q3|q4|fy|full.year)/i.test((k.period||'')+' '+(k.label||'')));
+ const periods=execution.length?`<div class="dd-period-flow" aria-label="FY 执行路径">${execution.map(k=>`<div class="dd-period"><div class="p">${esc(k.period||'KPI')}</div><div class="n">${ddValue(k.value,k.unit)}</div><div class="l">${esc(k.label||'')}${k.comparison?' · '+esc(k.comparison):''}</div><div style="margin-top:6px">${ddEvidenceRefs(k.evidenceIds)}</div></div>`).join('')}</div>`:'';
+ const guides=(c.guidanceBridge||[]).map(g=>`<div class="dd-guide"><div class="p">${esc(g.label||g.id)}</div><div class="move"><span>${ddValue(g.prior,g.unit)}</span><i aria-hidden="true">→</i><span>${ddValue(g.current,g.unit)}</span></div><div class="l">${esc(g.interpretation||'')}</div><div style="margin-top:6px">${ddEvidenceRefs(g.evidenceIds)}</div></div>`).join('');
+ return periods+(guides?`<div class="dd-guide-grid">${guides}</div>`:'<div class="note">暂无指引桥。</div>');
+}
+function ddRelationshipNode(r){
+ const cp=r.counterparty||{};
+ return `<article class="dd-eco-node"><div class="dd-eco-name"><span>${esc(cp.name||cp.companyId||'未命名')}</span>${cp.ticker?`<span class="dd-eco-ticker">${esc(cp.ticker)}</span>`:''}</div><div class="dd-eco-copy">${esc(r.role||'')}${r.dependency?'<br><b>依赖：</b>'+esc(r.dependency):''}${r.opportunity?'<br><b>机会：</b>'+esc(r.opportunity):''}${r.risk?'<br><b>风险：</b>'+esc(r.risk):''}${r.substitutionDifficulty?'<br>替代难度 '+esc(r.substitutionDifficulty):''}${r.confidence?' · 置信度 '+esc(r.confidence):''}</div><div style="margin-top:5px">${ddEvidenceRefs(r.evidenceIds)}</div></article>`;
+}
+function ddEcosystem(c){
+ const rel=c.relationships||[],by=layer=>rel.filter(r=>r.layer===layer),lane=(layer,title)=>`<section class="dd-eco-lane"><h3>${title}</h3>${by(layer).map(ddRelationshipNode).join('')||'<div class="note">暂无记录</div>'}</section>`;
+ return `<div class="dd-ecosystem">${lane('upstream','上游 · Upstream')}<section class="dd-core" aria-label="${esc(c.name)} 产业链中心"><div class="sym">${esc(c.ticker)}</div><div class="role">${esc(c.name)}<br>${esc((c.thesis||{}).summary||c.headline||'')}</div></section>${lane('downstream','下游 · Customers')}</div><div class="dd-side-groups"><section class="dd-side-group"><h3>互补与扩张 · Complements</h3>${by('complement').map(ddRelationshipNode).join('')||'<div class="note">暂无记录</div>'}</section><section class="dd-side-group"><h3>替代与对冲 · Substitutes</h3>${by('substitute').map(ddRelationshipNode).join('')||'<div class="note">暂无记录</div>'}</section></div>`;
+}
+function ddResearchItem(x){
+ return `<article class="dd-item"><h4>${esc(x.title||x.id)}</h4><p>${esc(x.mechanism||'')}</p>${x.horizon?`<span class="horizon">${esc(x.horizon)}</span>`:''}${ddArr(x.indicators).length?`<div class="dd-tags">${ddArr(x.indicators).map(v=>`<span class="chip">${esc(ddText(v))}</span>`).join('')}</div>`:''}${x.invalidation?`<div class="dd-invalidation"><b>失效条件：</b>${esc(x.invalidation)}</div>`:''}<div style="margin-top:7px">${ddEvidenceRefs(x.evidenceIds)}</div></article>`;
+}
+function ddOpportunityRisk(c){
+ const col=(kind,title,rows)=>`<section class="dd-matrix-col ${kind}"><h3>${title}</h3>${rows.map(ddResearchItem).join('')||'<div class="note">暂无记录</div>'}</section>`;
+ return `<div class="dd-matrix">${col('opp','机会 · Opportunity',c.opportunities||[])}${col('risk','风险 · Risk',c.risks||[])}</div>`;
+}
+function ddScenarios(c){
+ const order={bull:0,base:1,bear:2},rows=(c.scenarios||[]).slice().sort((a,b)=>(order[a.case]??9)-(order[b.case]??9));
+ return rows.length?`<div class="dd-scenarios">${rows.map(s=>`<article class="dd-scenario" data-case="${esc(s.case||'')}"><div class="case">${esc(s.case||'情景')}</div><h3>${esc(s.title||s.id)}</h3><div class="cap" style="margin-top:12px">成立条件</div>${ddBullets(s.conditions)}<div class="cap" style="margin-top:12px">对论点的含义</div>${ddBullets(s.implications)}<div class="cap" style="margin-top:12px">观察指标</div>${ddBullets(s.indicators)}<div style="margin-top:8px">${ddEvidenceRefs(s.evidenceIds)}</div></article>`).join('')}</div>`:'<div class="note">暂无情景分析。</div>';
+}
+function ddMonitoring(c){
+ const M=c.monitoring||{},group=(title,rows)=>`<section class="dd-monitor"><h3>${title}</h3>${rows.length?`<ul>${rows.map(x=>`<li><span class="box" aria-hidden="true">□</span><b>${esc(x.signal||x.id)}</b>${x.whyItMatters?'<br>'+esc(x.whyItMatters):''}<div>${ddEvidenceRefs(x.evidenceIds)}</div></li>`).join('')}</ul>`:'<div class="note">暂无记录</div>'}</section>`;
+ return `<div class="dd-monitor-grid">${group('催化剂',M.catalysts||[])}${group('论点失效信号',M.invalidationSignals||[])}${group('开放问题',M.openQuestions||[])}</div>`;
+}
+function ddEvidenceLedger(c){
+ const D=ddData()||{},sources=D.sources||[],sm=new Map(sources.map(s=>[s.id,s])),used=new Set();
+ const evidence=(c.evidence||[]).map(e=>{const links=ddArr(e.sourceIds).map(id=>{used.add(id);const s=sm.get(id),u=s&&safeUrl(s.url);return s?(u?`<a href="${u}" target="_blank" rel="noopener noreferrer">${esc(s.title||id)}</a>`:`<span>${esc(s.title||id)} · 链接已拦截</span>`):`<span>${esc(id)}</span>`;}).join('<br>');return `<tr><td class="l"><b>${esc(e.id)}</b><br><span class="dd-evidence-type">${esc(e.type||'未分类')}</span></td><td class="l">${esc(e.claim||'')}</td><td class="l">${links||'—'}</td><td class="l">${esc(e.locator||'—')}</td></tr>`;}).join('');
+ const companySources=sources.filter(s=>used.has(s.id));
+ const sourceList=companySources.map(s=>{const u=safeUrl(s.url);return `<li>${u?`<a href="${u}" target="_blank" rel="noopener noreferrer">${esc(s.title||s.id)}</a>`:`<span>${esc(s.title||s.id)} · 链接已拦截</span>`}<br>${esc(s.publisher||'')}${s.publishedAt?' · '+esc(s.publishedAt):''}${s.type?' · '+esc(s.type):''}</li>`;}).join('');
+ return `${foldCard('证据账本','reported fact · management statement · analyst inference',`<div id="dd-evidence" class="scroll"><table><thead><tr><th class="l">ID / Type</th><th class="l">Claim</th><th class="l">Source</th><th class="l">Locator</th></tr></thead><tbody>${evidence||'<tr><td class="l">—</td><td class="l">暂无证据</td><td class="l">—</td><td class="l">—</td></tr>'}</tbody></table></div>`,0,(c.evidence||[]).length+' evidence')}${foldCard('来源清单','仅显示当前公司证据引用的正式来源',`<ul class="dd-source-list">${sourceList||'<li>暂无来源</li>'}</ul>`,0,companySources.length+' sources')}`;
+}
+function ddJump(id){const el=document.getElementById(id);if(!el)return;el.setAttribute('tabindex','-1');el.focus({preventScroll:true});el.scrollIntoView({block:'start',behavior:PRM?'auto':'smooth'});}
+function deepDiveSelect(id){
+ const c=deepDiveMatch(id);if(!c)return;DDSEL=c.companyId;reportTicker=c.ticker;
+ const panel=document.querySelector('#right .seg[data-seg="deepdive"]');if(panel){panel.innerHTML=companyDeepDiveTab();fixThScope(panel);}
+}
+function deepDiveOpen(id){const c=deepDiveMatch(id);if(!c)return;
+ const mounted=sel==='__OV__'&&document.querySelector('#right .seg[data-seg="deepdive"]')?.firstElementChild;
+ DDSEL=c.companyId;reportTicker=c.ticker;ovGo('deepdive');if(mounted)deepDiveSelect(id);
+}
+let reportTicker='';
+function reportMetrics(r){
+ const formatter=new Intl.NumberFormat('en',{notation:'compact',maximumFractionDigits:2});
+ const amount=v=>Number.isFinite(v)?formatter.format(v)+(r.currency?' '+esc(r.currency):'（币种未披露）'):'—';
+ const pct=v=>Number.isFinite(v)?v.toFixed(1)+'%':'—';
+ const filing=r.filing||{},fu=filing.url&&safeUrl(filing.url),su=r.statementUrl&&safeUrl(r.statementUrl);
+ const values=[['季度营收',amount(r.revenue)],['营收同比',pct(r.revenueYoYPct)],['营业利润率',pct(r.operatingMarginPct)],['净利润',amount(r.netIncome)]];
+ return `<div class="report-period"><b>${esc(r.ticker)}</b><span>${r.periodEnd?'报告期末 '+esc(r.periodEnd):'季度报表暂缺'} · ${esc(r.statementSource||'Yahoo Finance')}${r.published?' · 披露 '+esc(r.published):''}</span></div><dl class="report-values">${values.map(([label,v])=>`<div><dt>${label}</dt><dd>${v}</dd></div>`).join('')}</dl><div class="report-links">${su?`<a href="${su}" target="_blank" rel="noopener noreferrer">${r.statementSource==='FMP'?'发行人披露记录':'季度报表'} ↗</a>`:''}${fu?`<a href="${fu}" target="_blank" rel="noopener noreferrer">${esc(filing.form)} · ${esc(filing.date)} ↗</a>`:'<span>披露文件链接暂缺</span>'}${r.priorYearPeriodEnd?`<span>同期 ${esc(r.priorYearPeriodEnd)}</span>`:''}</div>`;
+}
+function selectReport(ticker){
+ const r=ddData()?.portfolioReports?.companies?.find(x=>x.ticker===ticker),slot=document.getElementById('held-report-detail');
+ if(r&&slot){reportTicker=ticker;slot.innerHTML=reportMetrics(r);}
+}
+function heldReportsCard(data,preferred){
+ const review=data.portfolioReports,rows=review?.companies||[];
+ if(!rows.length)return '';
+ const row=rows.find(r=>r.ticker===reportTicker)||rows.find(r=>r.ticker===preferred)||rows[0];
+ reportTicker=row.ticker;
+ return `<section class="card report-card"><div class="research-heading"><div><h2>持仓财报</h2><p>报表覆盖 ${review.statementCount} / ${rows.length} 家 · 披露链接 ${review.filingCount} 家 · ${esc(review.asOf)} 核对</p></div><label>选择公司<select class="dd-select" onchange="selectReport(this.value)">${rows.map(r=>`<option value="${esc(r.ticker)}" ${r===row?'selected':''}>${esc(r.ticker)}</option>`).join('')}</select></label></div><div id="held-report-detail" aria-live="polite">${reportMetrics(row)}</div></section>`;
+}
+
+function companyDeepDiveTab(){
+ const D=ddData(),companies=ddCompanies(),c=ddCurrent();
+ if(!D||!c)return `<div class="card t1"><div class="dh"><h2 class="t">公司深研<span class="t-en">COMPANY DEEP DIVE</span></h2><span class="nm">论点 · 产业链 · 证据 · 情景</span></div><div class="note" style="line-height:1.8">暂无公司深研数据。运行 <b>python3 scripts/company_deep_dive.py</b> 生成 <b>output/company_deep_dives.json</b>，再重新生成仪表板。</div></div>`;
+ DDSEL=c.companyId;const T=c.thesis||{},fresh=ddFreshness(c),status=T.status||'研究中',opts=companies.map(x=>`<option value="${esc(x.companyId)}" ${x.companyId===c.companyId?'selected':''}>${esc(x.ticker)} · ${esc(x.name)}</option>`).join('');
+ const jumps=[['dd-financials','财务'],['dd-guidance','指引'],['dd-ecosystem','产业链'],['dd-matrix','机会/风险'],['dd-scenarios','情景'],['dd-monitoring','监控'],['dd-evidence','证据']].map(x=>`<button type="button" onclick="ddJump('${x[0]}')">${x[1]}</button>`).join('');
+ return `${heldReportsCard(D,c.ticker)}<div class="card dd-hero"><div class="dh"><h2 class="t">${esc(c.ticker)}<span class="t-en">COMPANY DEEP DIVE</span></h2><span class="nm">${esc(c.name)} · 论点更新 ${esc(c.researchAsOf||D.researchAsOf||'—')}</span></div><div class="dd-toolbar"><label for="dd-company-select">公司研究档案<select id="dd-company-select" class="dd-select" onchange="deepDiveSelect(this.value)">${opts}</select></label><div class="dd-jumps" aria-label="跳转到深研章节">${jumps}</div></div><div class="dd-thesis-grid"><div><div style="display:flex;gap:7px;flex-wrap:wrap;align-items:center"><span class="chip" style="color:${ddStatusTone(status)};border-color:${ddStatusTone(status)}">${esc(status)}</span><span class="chip" style="color:${fresh.tone};border-color:${fresh.tone}" role="status">研究新鲜度 · ${esc(fresh.label)}</span>${D.decisionGrade===false?'<span class="chip">研究专用 · 非交易指令</span>':''}</div><div class="dd-thesis">${esc(c.headline||T.summary||'—')}</div><div class="note" style="margin-top:8px">${esc(T.summary||'')}</div>${T.baseCase?`<div class="dd-invalidation" style="margin-top:10px"><b>Base case：</b>${esc(T.baseCase)}</div>`:''}<div style="margin-top:7px">${ddEvidenceRefs(T.evidenceIds)}</div></div><div class="dd-callout"><div><div class="k">核心机会</div><div class="v">${esc(T.keyOpportunity||'—')}</div></div><div><div class="k">核心风险</div><div class="v">${esc(T.keyRisk||'—')}</div></div><div><div class="k">论点置信度</div><div class="v">${esc(T.confidence||'未声明')}</div></div></div></div>${ddLiveOverlay(c)}</div>
+ <section class="card" id="dd-financials"><div class="dh"><h2 class="t">Q1 / Q2 财务对照<span class="t-en">FINANCIALS</span></h2><span class="nm">报告值；不用市场价格回填财务事实</span></div>${ddSnapshotComparison(c)}</section>
+ <section class="card" id="dd-guidance"><div class="dh"><h2 class="t">FY 指引与执行桥<span class="t-en">GUIDANCE BRIDGE</span></h2><span class="nm">H1 → H2 required → Q3 → Q4 → FY</span></div>${ddGuidance(c)}</section>
+ <section class="card" id="dd-ecosystem"><div class="dh"><h2 class="t">产业链力学<span class="t-en">ECOSYSTEM</span></h2><span class="nm">依赖 · 传导 · 替代难度</span></div>${ddEcosystem(c)}</section>
+ <section class="card" id="dd-matrix"><div class="dh"><h2 class="t">机会 / 风险矩阵<span class="t-en">DECISION MATRIX</span></h2><span class="nm">机制 · 时间 · 指标 · 失效条件</span></div>${ddOpportunityRisk(c)}</section>
+ <section class="card" id="dd-scenarios"><div class="dh"><h2 class="t">情景树<span class="t-en">BULL / BASE / BEAR</span></h2><span class="nm">非目标价；用条件和信号管理论点</span></div>${ddScenarios(c)}</section>
+ <section class="card" id="dd-monitoring"><div class="dh"><h2 class="t">监控清单<span class="t-en">MONITORING</span></h2><span class="nm">财报 / 客户 capex / 供应链 / 出口政策</span></div>${ddMonitoring(c)}</section>
+ <div class="ref-divider" role="presentation">以下为证据审计 · 点开查看</div>${ddEvidenceLedger(c)}`;
 }
 function aiwTone(g){return {BUILD_MODEL:'#4FB286',DEEP_DIVE:'#72C49B',WATCH_EVIDENCE:'#E8B339',TRACK_CATALYST:'#D6A64A',WATCH_RESET:'#D59C3D',SPECULATIVE:'#B98CE0',ACTION_READY:'#45B47E',ALLOW_REVIEW:'#4FB286',VERIFY_DATA:'#D6A64A',WAIT_RESET:'#D59C3D',WAIT_SETUP:'#E8B339',PORTFOLIO_BLOCK:'#C985E8',BLOCK_DATA:'#E5707A',BLOCK:'#E5707A',DATA_REVIEW:'#6FA8DC'}[g]||'#888D96';}
 function aiwScoreColor(v){return v>=82?'#4FB286':(v>=70?'#E8B339':'#E5707A');}
@@ -5858,10 +7102,73 @@ function aiWatchlistCard(){
  ${foldCard('Thesis Correlation','portfolio exposure by AI thesis bucket',`<div class="scroll"><table><thead><tr><th class="l">Bucket</th><th>Portfolio weight</th></tr></thead><tbody>${thesisRows}</tbody></table></div><div style="display:flex;gap:7px;flex-wrap:wrap;margin-top:10px">${thesisHeld||'<span class="note">No matching held watchlist names.</span>'}</div>`,0,(thesis.totalMappedWeightPct??0)+'% mapped')}
  ${foldCard('Data Quality','价格 / FX / 异常波动审计',`<div class="scroll"><table><thead><tr><th class="l">代码</th><th>级别</th><th class="l">规则</th><th class="l">原因</th></tr></thead><tbody>${flags}</tbody></table></div>`,0,(model.dataQualityFlags||[]).length+' flags')}`;
 }
-function mfNum(v,d=0){v=Number(v);return Number.isFinite(v)?v.toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d}):'—';}
-function mfSigned(v,d=0,s=''){v=Number(v);return Number.isFinite(v)?`${v>0?'+':''}${mfNum(v,d)}${s}`:'—';}
+function mfNum(v,d=0){if(v==null||v==='')return '—';v=Number(v);return Number.isFinite(v)?v.toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d}):'—';}
+function mfSigned(v,d=0,s=''){if(v==null||v==='')return '—';v=Number(v);return Number.isFinite(v)?`${v>0?'+':''}${mfNum(v,d)}${s}`:'—';}
 function mfTone(v){return {SUPPORTED:'#4FB286',MIXED:'#E8B339',REJECTED:'#E5707A',UNKNOWN:'#888D96',ALLOW_REVIEW:'#4FB286',WATCH:'#E8B339',BLOCK:'#E5707A'}[v]||'#888D96';}
 function mfChip(v){return `<span class="chip" style="color:${mfTone(v)};border-color:${chipBd(mfTone(v))}">${esc(v||'—')}</span>`;}
+function mlFinite(v){if(v==null||v==='')return null;v=Number(v);return Number.isFinite(v)?v:null;}
+function mlNum(v,d=1){v=mlFinite(v);return v==null?'—':mfNum(v,d);}
+function mlValue(v,d=1,s=''){v=mlFinite(v);return v==null?'—':mfNum(v,d)+s;}
+function mlSigned(v,d=1,s=''){v=mlFinite(v);return v==null?'—':mfSigned(v,d,s);}
+function mlTone(level){return {LOW:'#4FB286',WATCH:'#8AA76B',ELEVATED:'#E8B339',HIGH:'#D98D45',CRITICAL:'#E5707A',BLOCK_DATA:'#888D96',PASS:'#4FB286',WARN:'#E8B339',BLOCK:'#E5707A'}[level]||'#888D96';}
+function mlDelta(v){v=mlFinite(v);return v==null?'—':`${v>0?'+':''}${v.toFixed(1)} pts`;}
+function memoryLeverageChart(D){
+ const rows=(D.timeSeries||[]).filter(r=>r&&r.date);
+ if(rows.length<2)return '<div class="note">有效历史不足，暂不能绘制六个月曲线。</div>';
+ const W=1040,H=330,L=48,R=18,T=22,B=42,pw=W-L-R,ph=H-T-B;
+ const x=i=>L+pw*i/Math.max(1,rows.length-1), y=v=>T+ph*(1-Math.max(0,Math.min(100,v))/100);
+ const bands=[[80,100,'#E5707A'],[65,80,'#D98D45'],[45,65,'#E8B339'],[25,45,'#8AA76B'],[0,25,'#4FB286']].map(b=>`<rect x="${L}" y="${y(b[1])}" width="${pw}" height="${y(b[0])-y(b[1])}" fill="${b[2]}" opacity=".055"/>`).join('');
+ const ticks=[0,25,45,65,80,100].map(v=>`<line x1="${L}" y1="${y(v)}" x2="${W-R}" y2="${y(v)}" stroke="var(--line)" stroke-width="1"/><text x="${L-8}" y="${y(v)+4}" text-anchor="end" fill="var(--mut)" font-size="11">${v}</text>`).join('');
+ const series=[
+  ['score','综合','#E8B339',r=>r.score,2.7],
+  ['kospi','KOSPI','#6FA8DC',r=>(r.entities||{}).kospi,1.5],
+  ['samsung','Samsung','#4FB286',r=>(r.entities||{}).samsung,1.5],
+  ['skHynix','SK hynix','#E5707A',r=>(r.entities||{}).skHynix,1.7],
+ ];
+ const paths=series.map(s=>{const pts=rows.map((r,i)=>{const v=mlFinite(s[3](r));return v==null?null:`${x(i).toFixed(1)},${y(v).toFixed(1)}`;}).filter(Boolean);return pts.length>1?`<polyline fill="none" stroke="${s[2]}" stroke-width="${s[4]}" stroke-linecap="round" stroke-linejoin="round" points="${pts.join(' ')}"/>`:'';}).join('');
+ const last=rows[rows.length-1]||{},legend=series.map(s=>{const v=mlFinite(s[3](last));return `<span><i class="ln" style="color:${s[2]}"></i>${esc(s[1])} ${v==null?'—':v.toFixed(1)}</span>`;}).join('');
+ const mid=rows[Math.floor((rows.length-1)/2)]||rows[0],dates=[[rows[0],L,'start'],[mid,x(Math.floor((rows.length-1)/2)),'middle'],[last,W-R,'end']].map(d=>`<text x="${d[1]}" y="${H-13}" text-anchor="${d[2]}" fill="var(--mut)" font-size="11">${esc(d[0].date||'')}</text>`).join('');
+ return `<div class="legend">${legend}</div><div class="chartbox"><svg role="img" aria-label="韩国存储杠杆压力六个月曲线，0到100分" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">${bands}${ticks}${paths}${dates}</svg></div>`;
+}
+function memoryEvidenceCard(){
+ const flow=DATA.memoryFlow||{},e=flow.evidenceCoverage||DATA.memoryLeverage?.evidenceCoverage;
+ if(!e)return '<div class="card"><h2 class="t">数据覆盖</h2><p class="note">缺少带日期的融资、基金份额和库存记录。</p></div>';
+ const funds=e.funds||[],credit=e.issueCredit||[],shares=e.issueShares||[],history=flow.evidenceHistory||[];
+ const link=(url,label)=>/^https:\/\//.test(url||'')?`<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>`:esc(label);
+ const won=(v,scale)=>v==null?'—':mfNum(v/scale,2);
+ const etfRows=funds.map(f=>`<tr><th scope="row" class="l">${link(f.url,f.name)}<br><small>${esc(f.code)}</small></th><td>${mfNum(f.navDays)} / ${mfNum(f.flowDays)}<br><small>${esc(f.firstNav||'—')} → ${esc(f.lastNav||'—')}</small></td><td>${won(f.latestNetFlowKrw,1e8)}<br><small>${esc(f.lastFlow||'—')}</small></td><td>${mfNum(f.listedUnits)}<br><small>${esc(f.balanceAsOf||'—')} · ${mfNum(f.balanceDays)} 次披露</small></td><td>${won(f.netAssetsKrw,1e8)}<br><small>${esc(f.assetsAsOf||'—')} · ${mfNum(f.assetDays)} 次披露</small></td><td>${mlValue(f.physicalPctNav,0,'%')} / ${mlValue(f.derivativePctNav,0,'%')}<br><small>${esc(f.holdingsAsOf||'—')}</small></td></tr>`).join('');
+ const stockRows=shares.map(i=>`<tr><th scope="row" class="l">${link(i.url,i.code==='005930'?'三星电子':'SK 海力士')}</th><td>${mfNum(i.latestShares)}</td><td>${mfNum(i.days)}</td><td>${esc(i.first||'—')} → ${esc(i.last||'—')}${i.refreshFailed?'<br><small>在线更新失败，显示已存档观察</small>':''}</td></tr>`).join('');
+ const creditRows=credit.slice().reverse().map(i=>`<tr><td class="l">${esc(i.date)}</td><td>${won(i.samsungKrw,1e12)}</td><td>${won(i.skHynixKrw,1e12)}</td><td class="l">${link(i.url,i.source)} · ${esc(i.publishedAt)}</td></tr>`).join('');
+ const totalFlows=funds.reduce((n,i)=>n+(i.flowDays||0),0);
+ const data=history.length?(()=>{const cols=Array.from(new Set(history.flatMap(Object.keys)));const csv=[cols.join(','),...history.map(r=>cols.map(k=>r[k]??'').join(','))].join('\r\n');return `<a class="chip" download="memory-evidence-${esc(e.asOf)}.csv" href="data:text/csv;charset=utf-8,${encodeURIComponent(csv)}">导出逐日数据 CSV ↓</a>`;})():'';
+ return `<section class="card" id="memory-evidence"><div class="dh"><h2 class="t">存储研究 · 数据覆盖</h2><span class="nm">截至 ${esc(e.asOf)}　${data}</span></div><div class="badges">
+ <div class="badge"><div class="l">韩国市场融资与强平</div><div class="v">${mfNum(e.marketDays)} 天</div><div class="note">${esc(e.kofiaLastDate||'暂无日期')} · ${e.kofiaCurrent?'已更新':'数据滞后'}<br>${link(e.marketSourceUrl,e.marketSource||'来源未接入')}</div></div>
+ <div class="badge"><div class="l">杠杆 ETF 净流量</div><div class="v">${mfNum(totalFlows)} 条</div><div class="note">${funds.filter(f=>f.flowDays).length} 只基金 · 每日估算净申赎额</div></div>
+ <div class="badge"><div class="l">个股融资</div><div class="v">${mfNum(shares.reduce((n,i)=>n+i.days,0))} 条</div><div class="note">以股数计 · 另有 ${credit.length} 个日期的韩元余额</div></div>
+ <div class="badge"><div class="l">交易商净库存</div><div class="v">缺失</div><div class="note">缺少带多空方向的持仓账簿</div></div></div>
+ <p class="note"><b>杠杆压力</b>　仍缺逐日个股融资金额、强平金额及完整的基金份额与净资产历史。<br><b>资金流</b>　仍缺申购与赎回分项、互换合约明细及交易商净持仓。</p>
+ <details><summary>查看基金、个股和来源日期</summary><h3>杠杆 ETF</h3><div class="scroll"><table><thead><tr><th class="l">基金</th><th>NAV / 净流量天数</th><th>最近净流量（亿韩元）</th><th>上市份额</th><th>净资产（亿韩元）</th><th>实物 / 衍生品占 NAV</th></tr></thead><tbody>${etfRows}</tbody></table></div>
+ <p class="note">净流量由份额变动和单位净值估算，来源按亿韩元取整。持仓占比按披露日期展示。</p>
+ <h3>个股融资股数</h3><div class="scroll"><table><thead><tr><th class="l">公司</th><th>最近余额（股）</th><th>观察天数</th><th>观察区间</th></tr></thead><tbody>${stockRows}</tbody></table></div>
+ <h3>已披露的融资金额</h3><div class="scroll"><table><thead><tr><th class="l">余额日期</th><th>三星（万亿韩元）</th><th>海力士（万亿韩元）</th><th class="l">来源与发布日期</th></tr></thead><tbody>${creditRows||'<tr><td colspan="4">尚无已公布的金额</td></tr>'}</tbody></table></div></details></section>`;
+}
+
+function memoryLeverageCard(){
+ const D=DATA.memoryLeverage,H=((DATA.artifactHealth||{}).memoryLeverage||{});
+ if(!D)return `<div class="card t1"><div class="dh"><h2 class="t">韩国存储杠杆压力<span class="t-en">6M SCORE</span></h2><span class="nm">daily research monitor</span></div><div class="note" style="line-height:1.8">暂无有效评分数据；每日刷新会先补齐六个月韩国市场数据，再重算评分。${H.reason?` ${esc(H.reason)}`:''}</div></div>`;
+ const L=D.latest||{},Q=L.dataQuality||{},coverage=mlFinite(Q.weightCoverage),blocked=Q.status==='BLOCK'||mlFinite(L.score)==null,E=L.entities||{},C=L.components||{},M=(D.model||{}).componentWeights||{},P=L.sixMonthPeak||{},W=D.window||{};
+ const level=blocked?'BLOCK_DATA':(L.level||'—'),tone=mlTone(level);
+ const entityMeta=[['KOSPI','kospi'],['Samsung','samsung'],['SK hynix','skHynix']];
+ const entities=entityMeta.map(([label,key])=>{const e=E[key]||{},v=mlFinite(e.score);return `<div class="badge"><div class="l">${label}</div><div class="v" style="color:${mlTone(e.level)}">${v==null?'—':v.toFixed(1)} <span class="note">${esc(e.level||'')}</span></div><div class="note">1D ${mlDelta(e.change1d)} · 5D ${mlDelta(e.change5d)}</div></div>`;}).join('');
+ const compMeta=[['融资拥挤','marginCrowding'],['市场去杠杆','deleveraging'],['存储股压力','equityDrawdown'],['2x 产品痛感','leveragedProductPain']];
+ const components=compMeta.map(([label,key])=>{const c=C[key]||{},v=mlFinite(c.score),weight=mlFinite(M[key]);return `<div style="margin-top:9px"><div style="display:flex;justify-content:space-between;gap:12px"><span>${label} <span class="note">${weight==null?'':Math.round(weight*100)+'%'}</span></span><b style="color:${mlTone(c.level)}">${v==null?'—':v.toFixed(1)} · ${esc(c.level||'—')}</b></div><div style="height:7px;background:var(--line);border-radius:999px;overflow:hidden;margin-top:5px"><div style="height:100%;width:${v==null?0:Math.max(0,Math.min(100,v))}%;background:${mlTone(c.level)}"></div></div></div>`;}).join('');
+ const S=D.structuralLeverage||{},samsung=S.samsung||{},hynix=S.skHynix||{};
+ const structural=`<div class="badges"><div class="badge"><div class="l">Samsung · D/E</div><div class="v">${mlValue(samsung.debtToEquityPct,2,'%')}</div><div class="note">净负债/权益 ${mlSigned(samsung.netDebtToEquityPct,2,'%')} · 经营杠杆 ${mlValue(samsung.operatingLeverageQoq,2,'x')}</div></div><div class="badge"><div class="l">SK hynix · D/E</div><div class="v">${mlValue(hynix.debtToEquityPct,2,'%')}</div><div class="note">净负债/权益 ${mlSigned(hynix.netDebtToEquityPct,2,'%')} · 经营杠杆 ${mlValue(hynix.operatingLeverageQoq,2,'x')}</div></div></div><div class="note" style="line-height:1.7">截至 ${esc(S.asOf||'—')}。季度财务杠杆单独展示，不插值进每日压力分。</div>`;
+ const gaps=(D.dataGaps||[]).map(g=>`<li>${esc(g)}</li>`).join('')||'<li>暂无记录的数据缺口。</li>';
+ return `<div class="card t1"><div class="dh"><h2 class="t">韩国存储杠杆压力<span class="t-en">6M SCORE</span></h2><span class="nm">${esc(D.asOf||'—')} · ${esc(Q.status||H.status||'—')} · research-only</span></div><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(280px,100%),1fr));gap:18px;align-items:start"><div><div class="cap">当前综合压力</div><div style="font:500 clamp(38px,7vw,68px)/1 var(--f-mono);color:${tone};margin:8px 0">${blocked?'—':mlNum(L.score,1)}<span style="font-size:18px;color:var(--mut)"> / 100</span></div><div><span class="chip" style="color:${tone};border-color:${chipBd(tone)}">${esc(level)}</span> <span class="chip">P${mlNum(L.percentile126d,1)}</span></div><div class="note" style="line-height:1.75;margin-top:10px">1D ${mlDelta(L.change1d)} · 5D ${mlDelta(L.change5d)}<br>六个月峰值 ${mlNum(P.score,1)} · ${esc(P.date||'—')}<br>有效 ${mlNum(W.validScoreObservations,0)} 个交易日 · 覆盖 ${coverage==null?'—':mfNum(coverage*100,0)+'%'}</div></div><div><div class="cap">四因子压力</div>${components}</div></div><div class="badges">${entities}</div><div class="note" style="line-height:1.7;margin-top:8px"><b>读法：</b>高分表示可观察到的杠杆更拥挤或承受更高的去杠杆压力；它不是下跌概率、崩盘概率或自动交易信号。</div>${memoryLeverageChart(D)}</div>
+ ${foldCard('季度结构杠杆','资产负债表与经营杠杆，独立于日频压力分',structural,0,esc(S.asOf||'—'))}
+ ${foldCard('模型与数据缺口','0–100 点时百分位；缺失不填 0，低于 60% 覆盖即 BLOCK',`<ul class="note" style="line-height:1.8;margin:0;padding-left:20px">${gaps}</ul>`,0,(D.dataGaps||[]).length+' gaps')}`;
+}
 function memoryFlowCard(){
  const D=DATA.memoryFlow;
  if(!D||!D.symbols)return `<div class="card t1"><div class="dh"><h2 class="t">存储资金流<span class="t-en">FLOW</span></h2><span class="nm">observed flow · leverage · dealer scenarios</span></div><div class="note" style="line-height:1.8">暂无 memory-flow 数据。运行 <b>python3 scripts/memory_flow.py</b>，再运行 <b>python3 generate.py --no-fetch</b>。工具不会把价格形态伪装成做市商库存。</div></div>`;
@@ -5877,7 +7184,7 @@ function memoryFlowCard(){
  const parity=P.status==='available_non_synchronous_proxy'?`<div class="badges"><div class="badge"><div class="l">ADR</div><div class="v">${esc(P.adrSymbol)} $${mfNum(P.adrPriceUsd,2)}</div><div class="note">${esc(P.adrPriceAsOf||'')}</div></div><div class="badge"><div class="l">ADR隐含韩国原股</div><div class="v">₩${mfNum(P.adrImpliedLocalKrw,0)}</div><div class="note">${ratioNote}</div></div><div class="badge"><div class="l">非同步溢价</div><div class="v ${cls(P.premiumDiscountPct)}">${mfSigned(P.premiumDiscountPct,2,'%')}</div><div class="note">不是保证可套利价差</div></div></div>`:(P.offerPriceUsd!=null?`<div class="badges"><div class="badge"><div class="l">发行锚</div><div class="v">$${mfNum(P.offerPriceUsd,2)}</div><div class="note">SKHYV → SKHY · 二手来源临时锚，尚非二级成交价</div></div><div class="badge"><div class="l">发行锚隐含韩国原股</div><div class="v">₩${mfNum(P.offerImpliedLocalKrw,0)}</div><div class="note">${ratioNote} · FX ${mfNum(P.offerFxKrwPerUsd,1)}</div></div><div class="badge"><div class="l">对韩国收盘非同步溢价</div><div class="v ${cls(P.offerPremiumDiscountPct)}">${mfSigned(P.offerPremiumDiscountPct,2,'%')}</div><div class="note">订单意向 ${mfNum(P.bookIndicationsMultiple,1)}x ≠ 长期持仓</div></div><div class="badge"><div class="l">新增股份</div>${dilution}</div></div>`:`<div class="note">ADR price status: ${esc(P.status||'unavailable')} · ${esc(P.adrSymbol||'SKHYV')} → ${esc(P.regularSymbol||'SKHY')}。上市前/无成交时不计算假溢价。</div>`);
  const gaps=(D.dataGaps||[]).map(g=>`<tr><td class="l"><b>${esc(g.id)}</b></td><td>${esc(g.severity||'')}</td><td class="l">${esc(g.gap||'')}</td><td class="l">${esc(g.upgradePath||'')}</td></tr>`).join('');
  return `<div class="card t1"><div class="dh"><h2 class="t">存储资金流<span class="t-en">FLOW</span></h2><span class="nm">US ref ${esc(D.asOf||'—')} · Korea ${esc(((F.price||{}).koreaClosedAsOf)||'—')} · generated ${esc((D.generatedAt||'').replace('T',' ').slice(0,19))} · research-only</span></div><div class="note" style="line-height:1.7;margin-bottom:10px"><b>读法：</b>先看真实投资者分类，再看量价/卖空/期权代理，最后才允许行为推断。做市商净库存、客户方向和“意图”不在公开数据里。</div><div class="badges">${hypotheses}</div></div>
- <div class="card"><div class="dh"><h2 class="t">杠杆清洗审计<span class="t-en">LEVERAGE</span></h2><span class="nm">KOFIA official market balances + 3 SK hynix 2x proxies</span></div><div class="badges"><div class="badge"><div class="l">2x产品距20D高点</div><div class="v neg">${mfSigned(L.averageDrawdownFrom20dHighPct,1,'%')}</div><div class="note">pain confirmed ≠ positions cleared</div></div><div class="badge"><div class="l">2x个人/其他残差 5D</div><div class="v ${cls(L.individualOtherResidual5dShares)}">${mfSigned(L.individualOtherResidual5dShares,0)}</div><div class="note">仍净买是“洗净”反证</div></div><div class="badge"><div class="l">全市场融资余额</div><div class="v">₩${mfNum(M.totalMarginCreditTrillionKrw,3)}tn</div><div class="note">距30-session峰 ${mfSigned(M.totalMarginCreditFrom30dPeakPct,2,'%')} · KOSPI ${mfSigned(M.kospiMarginCreditFrom30dPeakPct,2,'%')}</div></div><div class="badge"><div class="l">客户保证金 / 现金缓冲</div><div class="v">₩${mfNum(M.customerDepositsTrillionKrw,3)}tn</div><div class="note">融资/保证金 ${mfNum(M.marginCreditToCustomerDepositsPct,2)}% · 20D ${mfSigned(M.marginCreditToDeposits20dChangePp,2,'pp')}</div></div><div class="badge"><div class="l">最新实际反向买卖</div><div class="v">₩${mfNum(M.forcedLiquidationBillionKrw,3)}bn</div><div class="note">${M.forcedLiquidationDataStatus==='available'?`比率 ${mfNum(M.forcedLiquidationRatioPct,1)}%`:'最新值缺失，未按 0 处理'} · KOFIA ${esc(M.asOf||'—')}</div></div><div class="badge"><div class="l">出清确认</div><div class="v" style="color:${L.positionClearingConfirmed?'#4FB286':'#E5707A'}">${L.positionClearingConfirmed?'YES':'NO'}</div><div class="note">市场融资仍高；还缺ETF份额/申赎</div></div></div></div>
+ <div class="card"><div class="dh"><h2 class="t">杠杆清洗审计<span class="t-en">LEVERAGE</span></h2><span class="nm">${esc(M.source||'KOFIA')} · ${esc(M.asOf||'—')} · 3 SK hynix 2x ETFs</span></div><div class="badges"><div class="badge"><div class="l">2x产品距20D高点</div><div class="v neg">${mfSigned(L.averageDrawdownFrom20dHighPct,1,'%')}</div><div class="note">pain confirmed ≠ positions cleared</div></div><div class="badge"><div class="l">2x个人/其他残差 5D</div><div class="v ${cls(L.individualOtherResidual5dShares)}">${mfSigned(L.individualOtherResidual5dShares,0)}</div><div class="note">仍净买是“洗净”反证</div></div><div class="badge"><div class="l">全市场融资余额</div><div class="v">₩${mfNum(M.totalMarginCreditTrillionKrw,3)}tn</div><div class="note">距30-session峰 ${mfSigned(M.totalMarginCreditFrom30dPeakPct,2,'%')} · KOSPI ${mfSigned(M.kospiMarginCreditFrom30dPeakPct,2,'%')}</div></div><div class="badge"><div class="l">客户保证金 / 现金缓冲</div><div class="v">₩${mfNum(M.customerDepositsTrillionKrw,3)}tn</div><div class="note">融资/保证金 ${mfNum(M.marginCreditToCustomerDepositsPct,2)}% · 20D ${mfSigned(M.marginCreditToDeposits20dChangePp,2,'pp')}</div></div><div class="badge"><div class="l">最新实际反向买卖</div><div class="v">₩${mfNum(M.forcedLiquidationBillionKrw,3)}bn</div><div class="note">${M.forcedLiquidationDataStatus==='available'?`比率 ${mfNum(M.forcedLiquidationRatioPct,1)}%`:'最新值缺失，未按 0 处理'} · KOFIA ${esc(M.asOf||'—')}</div></div><div class="badge"><div class="l">出清确认</div><div class="v" style="color:${L.positionClearingConfirmed?'#4FB286':'#E5707A'}">${L.positionClearingConfirmed?'YES':'NO'}</div><div class="note">市场融资仍高；还缺ETF份额/申赎</div></div></div></div>
  <div class="card"><div class="dh"><h2 class="t">海力士：成交卖空 ≠ 净空 ≠ 借券<span class="t-en">SHORT / LOAN</span></h2><span class="nm">KRX official + KSD SEIBRO</span></div><div class="badges"><div class="badge"><div class="l">最新卖空成交占比</div><div class="v">${mfNum(hyShort.latestShortTransactionPct,2)}%</div><div class="note">20D加权 ${mfNum(hyShort.weighted20dShortTransactionPct,2)}% · z ${mfSigned(hyShort.latestZ20,2)}</div></div><div class="badge"><div class="l">需申报净空余额</div><div class="v">${mfNum(hyShort.reportedNetShortBalanceShares,0)}</div><div class="note">${mfNum(hyShort.reportedNetShortBalancePctOutstanding,4)}% issued shares · T+2 / threshold</div></div><div class="badge"><div class="l">KSD借券余额</div><div class="v">${mfNum(hyLoan.loanBalanceShares,0)}</div><div class="note">${mfNum(hyLoan.loanBalancePctOutstanding,3)}% issued shares · 20D ${mfSigned(hyLoan.loanBalance20dChangePct,2,'%')}</div></div><div class="badge"><div class="l">方向结论</div><div class="v" style="color:#E8B339">UNKNOWN</div><div class="note">借券还可用于做市、套利、交割与套保，不能全算方向性空头</div></div></div></div>
  <div class="card"><div class="dh"><h2 class="t">个股压力表<span class="t-en">TAPE</span></h2><span class="nm">latest closed bar only · live bars never confirm repair</span></div><div class="scroll"><table><thead><tr><th class="l">标的</th><th>Regime</th><th>Close</th><th>5D</th><th>vs EMA21</th><th>Gap / CLV</th><th>CMF20</th><th>Washout</th><th>Absorb</th><th>Distrib.</th><th>机构/外资</th><th>美散户</th><th>Short-volume</th><th>Short interest</th><th>Options</th><th>Gate</th></tr></thead><tbody>${decisionRows}</tbody></table></div><div class="note" style="margin-top:8px;line-height:1.6"><b>手机端可横滑查看全部列。</b> KRX/FINRA short-volume 都不是新增净空仓；KRX申报净空余额有门槛且 T+2。期权 OI 没有 dealer/customer 符号。WDC/STX 是 HDD 存储，不是 MU 式 HBM/DRAM。</div></div>
  <div class="card"><div class="dh"><h2 class="t">SK hynix 投资者分类<span class="t-en">KRX-DERIVED</span></h2><span class="nm">${esc(flow.asOf||'unavailable')} · secondary source</span></div><div class="scroll"><table><thead><tr><th>窗口</th><th>机构净股数</th><th>外资净股数</th><th>个人/其他残差</th><th>机构估算名义</th><th>外资估算名义</th></tr></thead><tbody>${flowRows}</tbody></table></div><div class="note" style="margin-top:8px"><b>手机端可横滑查看名义金额。</b> 外资持股 ${mfNum(flow.foreignOwnershipPct,2)}% · 20D ${mfSigned(flow.foreignOwnershipChange20dPp,2,'pp')}。残差不是券商标记的纯散户流。</div></div>
@@ -6002,7 +7309,7 @@ function marketMassComparisonTable(){
  }).join('');
  return `<div class="card"><div class="dh"><h2 class="t">Boundary Table</h2><span class="nm">5d / 80% default lens</span></div><div class="scroll"><table><thead><tr><th class="l">Ticker</th><th>Price</th><th>Center</th><th>Mass health</th><th>Friction</th><th>Agree</th><th>Quality</th><th>Build</th><th>Dist</th><th>Regime</th><th>Conf.</th><th>Fresh</th><th>Lower</th><th>Upper</th><th class="l">Flags</th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
 }
-function marketMassRenderSelected(){const selEl=document.getElementById('mm-symbol'),host=document.getElementById('mm-detail');if(!host)return;MMSEL=(selEl&&selEl.value)||MMSEL||mmSymbols()[0];host.innerHTML=marketMassDetail(MMSEL);fixThScope(host);armDraw(host);}
+function marketMassRenderSelected(){const selEl=document.getElementById('mm-symbol'),host=document.getElementById('mm-detail');if(!host)return;MMSEL=(selEl&&selEl.value)||MMSEL||mmSymbols()[0];releaseCharts(host);host.innerHTML=marketMassDetail(MMSEL);fixThScope(host);}
 function marketMassSelect(sym){if(!mmSymbols().includes(sym))return;MMSEL=sym;const s=document.getElementById('mm-symbol');if(s)s.value=sym;marketMassRenderSelected();}
 function marketMassTab(){
  const M=mmData(),syms=mmSymbols();
@@ -6026,11 +7333,11 @@ function mtSeries(D){
 }
 function mtEquityChart(D){
  const S=mtSeries(D);
- if(!S.length)return `<div class="card"><div class="dh"><h2 class="t">8年净值曲线<span class="t-en">MOMENTUM</span></h2></div><div class="note">Momentum strategy artifact has no chart series. Regenerate with <b>python3 scripts/momentum_top3.py</b>.</div></div>`;
+ if(!S.length)return `<div class="card"><div class="dh"><h2 class="t">${mtEsc(D.window?.years||'')}年净值曲线<span class="t-en">MOMENTUM</span></h2></div><div class="note">Momentum strategy artifact has no chart series. Regenerate with <b>python3 scripts/momentum_top3.py</b>.</div></div>`;
  const W=1120,H=360,P={l:52,r:12,t:12,b:26};
  let ymin=Infinity,ymax=-Infinity,xmin=Infinity,xmax=-Infinity;
  S.forEach(s=>(s.pts||[]).forEach(p=>{const x=new Date(p[0]).getTime(),y=Number(p[1]);if(isFinite(x)&&isFinite(y)&&y>0){xmin=Math.min(xmin,x);xmax=Math.max(xmax,x);ymin=Math.min(ymin,y);ymax=Math.max(ymax,y);}}));
- if(!isFinite(ymin)||!isFinite(ymax)||xmin===xmax)return `<div class="card"><div class="dh"><h2 class="t">8年净值曲线<span class="t-en">MOMENTUM</span></h2></div><div class="note">Momentum chart series is not usable yet.</div></div>`;
+ if(!isFinite(ymin)||!isFinite(ymax)||xmin===xmax)return `<div class="card"><div class="dh"><h2 class="t">${mtEsc(D.window?.years||'')}年净值曲线<span class="t-en">MOMENTUM</span></h2></div><div class="note">Momentum chart series is not usable yet.</div></div>`;
  ymin=Math.max(.2,ymin*.92);ymax*=1.08;
  const ly0=Math.log10(ymin),ly1=Math.log10(ymax);
  const X=d=>P.l+(new Date(d).getTime()-xmin)/(xmax-xmin)*(W-P.l-P.r);
@@ -6040,7 +7347,7 @@ function mtEquityChart(D){
  for(let y=new Date(xmin).getFullYear()+1;y<=new Date(xmax).getFullYear();y++){const xx=X(y+'-01-01');grid+=`<line x1="${xx}" x2="${xx}" y1="${P.t}" y2="${H-P.b}" stroke="var(--hair)"/><text x="${xx-14}" y="${H-7}" fill="var(--mut)">${y}</text>`;}
  const paths=S.map(s=>{const d=s.pts.map((p,i)=>(i?'L':'M')+X(p[0]).toFixed(1)+','+Y(Number(p[1])).toFixed(1)).join('');return `<path d="${d}" fill="none" stroke="${MT_COL[s.id]||'#8A8F98'}" stroke-width="${s.kind==='benchmark'?1.4:2.4}" stroke-dasharray="${s.kind==='benchmark'?'5 4':''}" opacity="${s.kind==='benchmark'?.8:1}"/>`;}).join('');
  const legend=S.map(s=>`<span><i class="${s.kind==='benchmark'?'lnd':'ln'}" style="color:${MT_COL[s.id]||'#8A8F98'}"></i>${mtEsc(s.label)} · ${mtMult(s.pts[s.pts.length-1][1])}</span>`).join('');
- return `<div class="card t1"><div class="dh"><h2 class="t">8年净值曲线<span class="t-en">LOG SCALE</span></h2><span class="nm">monthly signal · next-session hold · transaction-cost adjusted</span></div><div class="legend">${legend}</div><div class="chartbox"><svg class="mt-chart" role="img" aria-label="Momentum Top-3 log-scale equity curve" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">${grid}${paths}</svg></div><div class="note" style="margin-top:8px">Log scale keeps drawdowns and compounding comparable across high-return and benchmark lines. Universe uses current index membership, so absolute backtest returns are upper-bound research numbers.</div></div>`;
+ return `<div class="card t1"><div class="dh"><h2 class="t">${mtEsc(D.window?.years||'')}年净值曲线<span class="t-en">LOG SCALE</span></h2><span class="nm">monthly signal · next-session hold · transaction-cost adjusted</span></div><div class="legend">${legend}</div><div class="chartbox"><svg class="mt-chart" role="img" aria-label="Momentum Top-3 log-scale equity curve" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">${grid}${paths}</svg></div><div class="note" style="margin-top:8px">Log scale keeps drawdowns and compounding comparable across high-return and benchmark lines. Universe uses current index membership, so absolute backtest returns are upper-bound research numbers.</div></div>`;
 }
 function mtCycleHtml(c){
  if(!c)return'';
@@ -6054,7 +7361,7 @@ function mtSignalRows(s){
 }
 function mtStrategyCard(s){
  const m=s.metrics||{},col=MT_COL[s.id]||'var(--accent)';
- const kpis=[['Total',mtMult(m.total_x),'8y compound'],['CAGR',mtPct(m.cagr_pct),'annualized'],['Max DD',mtPct(m.max_dd_pct),'peak-to-trough'],['Sharpe',mtNum(m.sharpe,2),'daily returns'],['Monthly turnover',mtPct((m.monthly_turnover||0)*100,0),'avg rebalance']];
+ const kpis=[['Total',mtMult(m.total_x),'回测区间累计'],['CAGR',mtPct(m.cagr_pct),'annualized'],['Max DD',mtPct(m.max_dd_pct),'peak-to-trough'],['Sharpe',mtNum(m.sharpe,2),'daily returns'],['Monthly turnover',mtPct((m.monthly_turnover||0)*100,0),'avg rebalance']];
  return `<div class="card"><div class="dh"><h2 class="t" style="color:${col}">${mtEsc(s.label||s.id)}</h2><span class="nm">${mtEsc(s.id)} · ${s.lookback_months}m lookback · Top ${s.top_n} · ${mtEsc(s.weighting||'equal')}</span></div><div class="badges">${kpis.map(k=>`<div class="badge"><div class="l">${k[0]}</div><div class="v">${k[1]}</div><div class="note" style="font-size:var(--t-xs);margin-top:2px">${k[2]}</div></div>`).join('')}</div>${mtCycleHtml(s.cycle)}<div class="scroll"><table><thead><tr><th class="l">Current signal ${(s.current_signal||{}).as_of||''}</th><th>Lookback return</th><th>Weight</th></tr></thead><tbody>${mtSignalRows(s)}</tbody></table></div><div class="note" style="margin-top:8px;line-height:1.65">${mtEsc(s.role||'')} ${s.role?'· ':''}${mtEsc(s.thesis||'')}</div></div>`;
 }
 function mtLivePlanCard(D){
@@ -6072,19 +7379,22 @@ function momentumTop3Tab(){
  const w=D.window||{},cost=D.cost_per_side==null?'—':(Number(D.cost_per_side)*10000).toFixed(0)+'bp';
  const cards=(D.strategies||[]).map(mtStrategyCard).join('');
  const disc=D.disclaimer||"Survivorship bias: universe is today's index membership; decision support only.";
- return `<div class="card t1"><div class="dh"><h2 class="t">动量 Top-3 策略舱<span class="t-en">MOMENTUM</span></h2><span class="nm">window ${mtEsc(w.start||'—')} → ${mtEsc(w.end||'—')} · universe ${D.universe_size??'—'} · cost ${cost} · generated ${(D.generated_at||'').replace('T',' ')}</span></div><div class="note" style="line-height:1.7">${mtEsc(disc)} This page is embedded from the same artifact as the standalone Momentum Top-3 view and updates when <b>scripts/momentum_top3.py</b> refreshes prices and signals.</div></div>${mtEquityChart(D)}${mtLivePlanCard(D)}<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px">${cards}</div>${mtCompareTable(D)}`;
+ const monthly=[...new Set((D.strategies||[]).map(s=>s.current_signal?.as_of).filter(Boolean))].sort().join(' / ');
+ return `<section class="card val-intro"><div class="research-heading"><div><h2>动量策略</h2><p>${mtEsc(w.years||'—')} 年回测 · ${mtEsc(w.start||'—')} 至 ${mtEsc(w.end||'—')}</p></div></div><dl class="report-values"><div><dt>价格截至</dt><dd>${mtEsc(w.end||'—')}</dd></div><div><dt>已完成月末信号</dt><dd>${mtEsc(monthly||'—')}</dd></div><div><dt>成分股数量</dt><dd>${mtEsc(D.universe_size??'—')}</dd></div><div><dt>单边成本</dt><dd>${mtEsc(cost)}</dd></div></dl><details class="val-disclosure"><summary>研究假设与样本限制</summary>${mtEsc(disc)}${D.universe_warning?' · '+mtEsc(D.universe_warning):''}</details></section>${mtEquityChart(D)}${mtLivePlanCard(D)}<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px">${cards}</div>${mtCompareTable(D)}`;
 }
 function curveUnavailableCard(title){
  return `<div class="card"><div class="dh"><h2 class="t">${title}</h2><span class="chip" style="color:var(--accent);border-color:var(--chip-bd-amber)">时序不足</span></div><div class="note" style="line-height:1.7">组合时序少于 2 个可用点，因此不绘制曲线，也不会伪造收益/对比线。账户快照、持仓、现金、期权与研究面板仍可使用。请核对历史 CSV 后重跑 <b>python3 sync.py</b>。</div></div>`;
 }
 const PANEL_RENDERERS_OV={
- score: ()=>scorecardCard(),
+ score: ()=>decisionReplayCard()+holdingsDisclosure(),
  decide:()=>decisionLabCard(),
  fin:   ()=>financialStatusCard(),
+ valuation:()=>portfolioValuationCard(),
  aisemi:()=>aiSemiQuantCard(),
  aics:()=>aicsToolTab(),
+ deepdive:()=>companyDeepDiveTab(),
  aiwatch:()=>aiWatchlistCard(),
- memflow:()=>memoryFlowCard(),
+ memflow:()=>memoryEvidenceCard()+memoryLeverageCard()+memoryFlowCard(),
  qt:    ()=>qqqTqqqTab(),
  mass:  ()=>marketMassTab(),
  mom:   ()=>momentumTop3Tab(),
@@ -6098,6 +7408,7 @@ const PANEL_RENDERERS_OV={
      `<div class="note" style="margin-top:10px;line-height:1.6"><b>怎么读：</b>这条用 Yahoo <b>拆分/分红调整收盘价</b>与当日持股构造股票价值路径；它适合计算 TWR 与趋势，但历史美元点<b>不是券商账户 NAV</b>。当前持仓市值以上方券商卡片为准。要看回报，去"指数对比"的 ${gl('TWR','TWR')} 与本卡下方"真金白银桥"的 ${gl('MWR','MWR')}。底部色带仅供对照节奏。<b>非投资建议。</b></div></div>`:curveUnavailableCard('股票价值路径'))+
      counterfactualCard()+
      bridgeCard()+
+     ndxCreditSpreadPerformanceCard()+
      `<div class="ref-divider" role="presentation">以下为参考资料 · 点开查看</div>`+
      optionsExposureCard()+optionsSpreadLedgerCard()+optionResidualRiskCard()+renderOptions()+diagnosticsCard();
  },
@@ -6110,7 +7421,7 @@ const PANEL_RENDERERS_OV={
      contributionCard();
  },
  sig:   ()=>positionSignalsCard()+`<div class="ref-divider" role="presentation">以下为参考分析</div>`+resonanceCard()+fibRanking(),
- beh:   ()=>behaviorCard(),
+ beh:   ()=>recurringDecisionCard()+behaviorCard(),
  risk:  ()=>riskCard(),
  struct:()=>structureCard(),
  journal:()=>journalCard(),
@@ -6123,44 +7434,49 @@ const PANEL_AFTER_RENDER_OV={
  aics:()=>{try{aicsScenarioRender();fixThScope(document.querySelector('#right .seg[data-seg="aics"]'));}catch(e){}},
 };
 // Ensure a single OV panel is rendered; called on first activation. No-op if already populated.
+function showToolSource(seg){
+ const line=document.getElementById('tool-source');if(!line)return;
+ const keys=sel==='__OV__'?TOOL_SOURCES[seg]:(seg==='fin'?['financialStatus']:null);
+ const rows=FRESH.artifacts.filter(a=>keys&&keys.includes(a.artifact));
+ line.hidden=!rows.length;
+ if(!rows.length)return;
+ line.innerHTML=rows.map(a=>{
+  const state=String(a.status||''),old=a.stale||state==='stale';
+  const label=old?'历史研究':({missing:'数据缺失',invalid:'数据无效',provisional:'待复核',error:'数据异常',blocked:'数据受限'}[state]||(a.decisionGrade===false?'研究参考':'数据日期'));
+  const name=({memoryFlow:'资金流',memoryLeverage:'杠杆',closeVsIntraday:'收盘位置'})[a.artifact]||'';
+  const sessionNote=a.artifact==='closeVsIntraday'&&DATA.closeVsIntraday?.formingSessionExcluded?' · 已排除未收盘时段':'';
+  const reason=state==='provisional'?({aics:(DATA.aics?.backtest?.historyValidation?.evaluatedPairs??0)+' / '+(DATA.aics?.backtest?.historyValidation?.minimumEvaluatedPairs??12)+' 个验证区间',memoryFlow:'缺申赎分项与交易商净持仓',memoryLeverage:'缺连续融资金额与基金份额'}[a.artifact]||'覆盖待复核'):'';
+  return `<span><b>${esc(name?name+' · '+label:label)}</b>　${esc(a.asOf||'日期未知')}${old&&Number.isFinite(a.ageCalendarDays)?' · 距快照 '+a.ageCalendarDays+' 天':''}${sessionNote}${reason?` · <em>${esc(reason)}</em>`: ''}</span>`;
+ }).join('');
+}
 function ensureOvPanel(seg){
  if(sel!=='__OV__')return;
  const panel=document.querySelector('#right .seg[data-seg="'+seg+'"]');
- if(!panel||panel.innerHTML.trim()!=='')return;
+ if(!panel||panel.firstElementChild)return;
  const rdr=PANEL_RENDERERS_OV[seg];if(!rdr)return;
  try{panel.innerHTML=rdr();}catch(e){console.warn('panel render failed',seg,e);panel.innerHTML=`<div class="card"><div class="dh"><h2 class="t">${esc(segLabel(seg,'ov'))} 面板无法渲染</h2><span class="chip" style="color:var(--red);border-color:var(--chip-bd-red)">错误</span></div><div class="note">请重新生成数据并刷新页面：<b>python3 sync.py</b>。其他面板仍可使用。</div></div>`;return;}
- fixThScope(panel);armDraw(panel);
+ fixThScope(panel);
  const after=PANEL_AFTER_RENDER_OV[seg];if(after)after();
 }
 // screen-reader table semantics: every header cell announces as a column header.
 // One pass per render — cheaper than authoring scope into 180+ template-string <th>s.
 function fixThScope(root){(root||document).querySelectorAll('thead th:not([scope])').forEach(th=>th.setAttribute('scope','col'));}
-function renderOverview(){
+function renderOverview(requestedSeg){
  CHARTREG={};
- const ser=DATA.series||[],right=document.getElementById('right');
+ const right=document.getElementById('right');
  const _ins=document.getElementById('insight');if(_ins)_ins.innerHTML=insightBanner();   // verdict + KPI ledger sit adjacent
- const _ob=document.getElementById('onboard-slot');if(_ob)_ob.innerHTML=onboardStrip();   // onboarding lives below the ledger, out of the hero zone
- // Render skeleton: viewbar + seg-rail + empty seg panels. ensureOvPanel() populates each on first activate.
- // activeSeg from URL is rendered eagerly so the initial paint has actual content.
- const segs=['score','decide','fin','aisemi','aics','aiwatch','memflow','qt','mass','nw','cmp','mom','pfib','sig','risk','struct','beh','journal','rebal'];
- const _ls=lastSeg('ov');const initialSeg=segs.indexOf(_ls)>=0?_ls:DEFAULT_SEG.ov;   // validate stale/invalid localStorage seg so .on/syncWs/panelMarkup all agree
- const _segin=document.body.classList.contains('done')?' segin':'';   // post-load renders settle; initial load keeps the stagger
- const panelMarkup=segs.map(s=>`<div class="seg${s===initialSeg?_segin:''}" data-seg="${s}"${s===initialSeg?'':' hidden'}></div>`).join('');
+ // applyRoute activates the requested tool after mounting the shared navigation.
+ const segs=VALID_SEG.ov;
+ const initialSeg=segs.includes(requestedSeg)?requestedSeg:DEFAULT_SEG.ov;
+ const panelMarkup=segs.map(s=>`<div class="seg${s===initialSeg?' segin':''}" data-seg="${s}"${s===initialSeg?'':' hidden'}></div>`).join('');
  right.innerHTML=`
- <nav aria-label="工作区" class="ws-rail-wrap"><div class="ws-rail"><span class="rail-here">组合总览</span>${WS_MAP.map(w=>`<button data-ws="${w.id}" title="${w.segs.map(s=>segLabel(s,'ov')).join(' · ')}" onclick="wsGo('${w.id}')">${w.label}</button>`).join('')}</div></nav>
- <nav aria-label="组合分页" class="seg-rail-wrap"><div class="seg-rail"><button data-seg="score" title="每只持仓今天值不值得你看一眼">决策一览</button><button data-seg="decide" title="现金部署 · 择时 · 多视角量化裁决：理性该买什么">决策分析</button><button data-seg="fin" title="FMP 财务质量、财报记录与下一财报风险评分">财务状态</button><button data-seg="aisemi" title="AI 半导体产业链量化评分与资金瀑布">AI半导体</button><button data-seg="aics" title="AI 半导体资金流图谱、评分、情景和预警">AICS产业链</button><button data-seg="aiwatch" title="AI 旧能力重估观察池：价格刷新、评分、闸门">AI观察池</button><button data-seg="memflow" title="韩国与美国存储股的投资者流向、杠杆清洗和做市商情景">存储资金流</button><button data-seg="qt" title="QQQ 判断趋势，TQQQ/期权做执行">QQQ/TQQQ</button><button data-seg="mass" title="价格是否仍围绕成交重心运行，以及概率边界在哪里">重心边界</button><button data-seg="nw" title="我现在到底有多少钱（含现金 / 期权）">净值·账户</button><button data-seg="cmp" title="我跑赢大盘了吗">指数对比</button><button data-seg="mom" title="Momentum Top-3 策略、回测、当前信号和分批建仓进度">动量策略</button><button data-seg="pfib" title="整个组合的动能强弱与节奏（技术参考，非投资建议）">技术·节奏</button><button data-seg="sig" title="各持仓最近的技术信号">持仓信号</button><button data-seg="risk" title="哪只仓位贡献了最多波动">波动贡献</button><button data-seg="struct" title="钱和风险其实集中在哪几个主题">结构</button><button data-seg="beh" title="我的择时帮了还是拖了后腿">行为决策</button><button data-seg="journal" title="把你自己的交易当成诚实反馈：决策质量 vs 结果 + 成熟度评分 + 每周复盘">交易日志</button><button data-seg="rebal" title="该不该调仓、怎么调回我设的区间">再平衡计划</button></div></nav>
+ <nav class="analysis-nav" aria-label="分析导航">
+   <select id="workspace" aria-label="分析工作区" onchange="wsGo(this.value)">${WS_MAP.map(w=>`<option value="${w.id}">${w.label}</option>`).join('')}</select>
+   <div class="seg-rail" aria-label="工作区工具">${document.getElementById('portfolio-tabs').innerHTML}</div>
+ </nav>
+ <div id="tool-source" class="tool-source" hidden></div>
  ${panelMarkup}`;
- // Eagerly render the initial-seg panel so the first paint shows content (not an empty placeholder)
- ensureOvPanel(initialSeg);
- {const _b=right.querySelector('.seg-rail [data-seg="'+initialSeg+'"]');if(_b)_b.classList.add('on');}   // .on follows initialSeg (was hardcoded on score — mismatched when lastSeg('ov') differs and its workspace hides score)
- segWire();syncWs(initialSeg);bindCharts();updateCtx();renderOptSec();
- // Idle-prefetch other panels so subsequent tab clicks are instant. Skipped on browsers without rIC,
- // and rationed on low-end devices (≤4 cores or <4GB) — panels still render on demand at tab click.
- const _lowEnd=(navigator.deviceMemory&&navigator.deviceMemory<4)||(navigator.hardwareConcurrency&&navigator.hardwareConcurrency<=4);
- if(!_lowEnd){
-  const _ric=window.requestIdleCallback||function(cb){return setTimeout(()=>cb({didTimeout:false,timeRemaining:()=>1}),200);};
-  segs.forEach((s,i)=>{if(s===initialSeg)return;_ric(()=>ensureOvPanel(s),{timeout:1500+i*250});});
- }
+ segWire();bindCharts();renderOptSec();
 }
 function resonanceCard(){
  const bull=stocks.filter(x=>x.held&&x.fib&&x.fib.now&&x.fib.now.res==='bull').sort((a,b)=>b.fib.now.mom-a.fib.now.mom);
@@ -6437,8 +7753,13 @@ function wireRebal(){const seg=document.querySelector('.seg[data-seg="rebal"]');
  seg.querySelectorAll('[data-reb]').forEach(b=>b.onclick=()=>{if(b.disabled)return;const k=b.dataset.reb,v=b.dataset.v;if(k==='pol')rebalDraft.policy=v;if(k==='glide')rebalDraft.glide=v;rerenderRebal();});
  const cap=seg.querySelector('#rebCap');if(cap)cap.onchange=()=>{rebalDraft.cap=Math.max(5,Math.min(50,+cap.value||20));rerenderRebal();};
  const band=seg.querySelector('#rebBand');if(band)band.onchange=()=>{rebalDraft.band=Math.max(1,Math.min(20,+band.value||5));rerenderRebal();};
- const sv=seg.querySelector('#rebSave');if(sv)sv.onclick=()=>{rebalSave();rerenderRebal();};
- const cl=seg.querySelector('#rebClear');if(cl)cl.onclick=()=>{if(rebalDraft.setOn&&!confirm('清除已保存的规则、退回建议默认？'))return;rebalClear();rerenderRebal();};}
+ const sv=seg.querySelector('#rebSave');if(sv)sv.onclick=()=>{rebalSave();refreshRebalanceViews();};
+ const cl=seg.querySelector('#rebClear');if(cl)cl.onclick=()=>{if(rebalDraft.setOn&&!confirm('清除已保存的规则、退回建议默认？'))return;rebalClear();refreshRebalanceViews();};}
+function refreshRebalanceViews(){
+ document.querySelector('#right .seg[data-seg="score"]')?.replaceChildren();
+ document.getElementById('insight').innerHTML=insightBanner();
+ rerenderRebal();
+}
 function rerenderRebal(){const seg=document.querySelector('.seg[data-seg="rebal"]');if(seg){seg.innerHTML=rebalancePlanner();wireRebal();}}
 /* ===== Trade Journal + Investor-Maturity layer (per-position, localStorage) ===== */
 let journalState=null, journalDraft=null;
@@ -6583,9 +7904,18 @@ function wireJournalEditor(s){const seg=document.querySelector('.seg[data-seg="j
  seg.querySelectorAll('[data-jf]').forEach(b=>b.onclick=()=>{const f=b.dataset.jf;let v=b.dataset.jv;if(f==='conviction')v=+v;journalDraft[f]=(journalDraft[f]===v)?null:v;rerenderJournalEditor(s);});
  [['jEntry','planEntry'],['jTarget','planTarget'],['jStop','planStop']].forEach(([id,f])=>{const el=seg.querySelector('#'+id);if(el)el.oninput=()=>{journalDraft[f]=el.value===''?null:+el.value;};});
  [['jThesis','thesis'],['jLesson','lesson']].forEach(([id,f])=>{const el=seg.querySelector('#'+id);if(el)el.oninput=()=>{journalDraft[f]=el.value;};});   // sync textareas live so a chip click (which rebuilds the editor) can't wipe typed text
- const sv=seg.querySelector('#jSave');if(sv)sv.onclick=()=>{const t=seg.querySelector('#jThesis'),l=seg.querySelector('#jLesson');if(t)journalDraft.thesis=t.value;if(l)journalDraft.lesson=l.value;[['jEntry','planEntry'],['jTarget','planTarget'],['jStop','planStop']].forEach(([id,f])=>{const el=seg.querySelector('#'+id);if(el)journalDraft[f]=el.value===''?null:+el.value;});journalSaveEntry(s.sym,journalDraft);journalDraft=journalDrafts[s.sym]=Object.assign({},journalEntry(s.sym));rerenderJournalEditor(s);};
- const cl=seg.querySelector('#jClear');if(cl)cl.onclick=()=>{if(journalEntry(s.sym)&&!confirm('清除这只持仓的日志？'))return;journalClearEntry(s.sym);journalDraft=journalDrafts[s.sym]={};rerenderJournalEditor(s);};}
-function rerenderJournalEditor(s){const seg=document.querySelector('.seg[data-seg="journal"]');if(seg){seg.innerHTML=positionJournalEditor(s);wireJournalEditor(s);}}
+ const sv=seg.querySelector('#jSave');if(sv)sv.onclick=()=>{const t=seg.querySelector('#jThesis'),l=seg.querySelector('#jLesson');if(t)journalDraft.thesis=t.value;if(l)journalDraft.lesson=l.value;[['jEntry','planEntry'],['jTarget','planTarget'],['jStop','planStop']].forEach(([id,f])=>{const el=seg.querySelector('#'+id);if(el)journalDraft[f]=el.value===''?null:+el.value;});journalSaveEntry(s.sym,journalDraft);journalDraft=journalDrafts[s.sym]=Object.assign({},journalEntry(s.sym));rerenderJournalEditor(s,true);};
+ const cl=seg.querySelector('#jClear');if(cl)cl.onclick=()=>{if(journalEntry(s.sym)&&!confirm('清除这只持仓的日志？'))return;journalClearEntry(s.sym);journalDraft=journalDrafts[s.sym]={};rerenderJournalEditor(s,true);};}
+function rerenderJournalEditor(s,saved=false){
+ if(saved){
+  for(const key of ['price','fin']){
+   const panel=document.querySelector('#right .seg[data-seg="'+key+'"]');
+   if(panel){releaseCharts(panel);panel.replaceChildren();delete panel.dataset.loaded;}
+  }
+ }
+ const editor=document.querySelector('#right .seg[data-seg="journal"]');
+ if(editor){editor.innerHTML=positionJournalEditor(s);wireJournalEditor(s);}
+}
 // Recompute the EMA/momentum/RSI/state ribbons from s.prices on first use (memoized).
 // MIRRORS Python compute_fib exactly: same EMA seeding (first value), Wilder RSI with
 // neutral/non-predictive first-14 warm-up, mom=100*tanh(sep/0.06) rounded to 0.1,
@@ -6701,25 +8031,12 @@ function renderFib(s){
    <b>诚实说明：</b>“斐波那契周期更神奇”在学术上并无强证据——5/8/13/21 相比其它周期没有统计显著的超额收益。它真正有用的地方是<b>周期按几何级数(≈1.6 倍)递增</b>，天然形成快/中/慢分层，便于判断趋势结构；这来自间距而非数字的“神秘性”。本面板为技术分析参考，<b>非投资建议</b>。</details>
  </div>`;
 }
-function renderDetail(){
- if(sel==='__OV__'){renderOverview();return;}
- CHARTREG={};journalDraft=(sel!=='__OV__'?(journalDrafts[sel]||null):null);   // restore previously-typed draft for this symbol (positionJournalEditor lazy-initializes if absent)
- const _ins=document.getElementById('insight');if(_ins)_ins.innerHTML='';   // banner is overview-only
- const s=stocks.find(x=>x.sym===sel);if(!s){document.getElementById('right').innerHTML='';return;}
+function stockPricePanel(s){
  const badges=[['当前持股',s.held?fmtN(s.shares)+' 股':'已清仓'],['平均成本',s.held?fmt(s.avg):'—'],
   ['现价',fmt(s.curPrice)],['市值',s.held?fmt(s.value):'—'],
   ['未实现盈亏',s.held?`<span class="${cls(s.unreal)}">${fmt(s.unreal)} (${pct(s.unrealPct)})</span>`:'—'],
   ['已实现盈亏(窗口) '+qualityChip(s.realizedConfidence,s.realizedConfidence||'待核'),`<span class="${cls(s.realized)}">${fmt(s.realized)}</span>`]];
- const realizedQuality=`<div class="note" style="margin:8px 0 10px;padding:8px 10px;background:var(--bg2);border-left:3px solid ${s.realizedConfidence==='low'?'var(--red)':'var(--accent)'};line-height:1.65"><b>已实现 P&amp;L 口径：${esc(s.realizedConfidence||'未提供')}</b> · ${esc(s.realizedBasisScope||'平均成本重建')}。${(s.realizedWarnings||[]).length?`<br>复核：${(s.realizedWarnings||[]).map(esc).join('；')}`:' 仍为模型化平均成本，不等于券商选定的税务 lot P&amp;L。'}</div>`;
- const rows=s.txns.map(t=>{const tag=t.side==='BUY'?'<span class="tag b">买入</span>':(t.side==='SELL'?'<span class="tag s">卖出</span>':'<span class="tag o">期初底仓</span>');
-   return `<tr><td class="l">${esc(t.date)}</td><td class="l">${tag}</td><td>${fmtN(t.qty,0)}</td><td>${fmt(t.price)}</td>
-    <td>${fmt(t.amount)}</td><td>${fmtN(t.pos,0)}</td><td>${t.avg?fmt(t.avg):'—'}</td>
-    <td class="${cls(t.realized)}">${t.realized==null?'—':fmt(t.realized)}</td></tr>`;}).join('');
- document.getElementById('right').innerHTML=`
- ${viewBarStock(s)}
- <nav aria-label="个股分页" class="seg-rail-wrap"><div class="seg-rail"><button class="on" data-seg="price" title="价格曲线与你的买卖点">价格 · 操作</button><button data-seg="fin" title="FMP 财务质量、财报记录、下一财报风险与市场行为">财务状态</button><button data-seg="tx" title="逐笔交易明细">交易明细</button><button data-seg="fib" title="这只股票的斐波那契动能">斐波那契</button><button data-seg="journal" title="给这只持仓写下论点、计划与情绪（目标 <1 分钟）">日志</button></div></nav>
- <div class="seg segin" data-seg="price">
- <div class="card">
+ return ` <div class="card">
    <div class="dh"><h2 class="t">${esc(s.sym)}</h2><span class="nm">${esc(s.name)}</span>
      ${s.hasLegacy?'<span class="legacychip">含 '+D0+' 前旧底仓 · 成本按当日市价估算</span>':''}
      ${(()=>{const j=journalEntry(s.sym);if(!s.held)return '';
@@ -6729,32 +8046,48 @@ function renderDetail(){
    <div class="legend"><span><i class="ln" style="color:#8A8F98"></i>市场价格(Yahoo)</span><span><i class="lnd" style="color:#B89030"></i>持仓平均成本</span>
      <span><i class="ln" style="color:#E8B339"></i>当前价</span><span><i style="background:#4FB286;border-radius:50%"></i>买入(大小=金额)</span><span><i style="background:transparent;border:2px solid #E5707A;border-radius:50%;box-sizing:border-box"></i>卖出(空心环)</span></div>
    <div class="chartbox">${chart(s)}</div>
-   <div class="note" style="margin-top:8px"><b>怎么读：</b>灰线 = 市场收盘价(Yahoo)，琥珀阶梯 = 你的持仓平均成本，绿实心 = 买入、红空心环 = 卖出（圆点大小 ≈ 成交金额）。价格与成交点都是历史事实，不预测未来。<b>非投资建议。</b></div></div>
- </div>
- <div class="seg" data-seg="fin" hidden>`+financialStockDetailCard(s)+`</div>
- <div class="seg" data-seg="tx" hidden>
- <div class="card"><div class="dh"><h2 class="t">交易明细</h2><span class="nm">${s.numTrades} 笔交易${s.hasLegacy?' · 另含期初底仓 1 行':''}</span></div>
+   <div class="note" style="margin-top:8px"><b>怎么读：</b>灰线 = 市场收盘价(Yahoo)，琥珀阶梯 = 你的持仓平均成本，绿实心 = 买入、红空心环 = 卖出（圆点大小 ≈ 成交金额）。价格与成交点都是历史事实，不预测未来。<b>非投资建议。</b></div></div>`;
+}
+function stockActivityPanel(s){
+ const realizedQuality=`<div class="note" style="margin:8px 0 10px;padding:8px 10px;background:var(--bg2);border-left:3px solid ${s.realizedConfidence==='low'?'var(--red)':'var(--accent)'};line-height:1.65"><b>已实现 P&amp;L 口径：${esc(s.realizedConfidence||'未提供')}</b> · ${esc(s.realizedBasisScope||'平均成本重建')}。${(s.realizedWarnings||[]).length?`<br>复核：${(s.realizedWarnings||[]).map(esc).join('；')}`:' 仍为模型化平均成本，不等于券商选定的税务 lot P&amp;L。'}</div>`;
+ const rows=s.txns.map(t=>{const tag=t.side==='BUY'?'<span class="tag b">买入</span>':(t.side==='SELL'?'<span class="tag s">卖出</span>':'<span class="tag o">期初底仓</span>');
+   return `<tr><td class="l">${esc(t.date)}</td><td class="l">${tag}</td><td>${fmtN(t.qty,0)}</td><td>${fmt(t.price)}</td>
+    <td>${fmt(t.amount)}</td><td>${fmtN(t.pos,0)}</td><td>${t.avg?fmt(t.avg):'—'}</td>
+    <td class="${cls(t.realized)}">${t.realized==null?'—':fmt(t.realized)}</td></tr>`;}).join('');
+ return ` <div class="card"><div class="dh"><h2 class="t">交易明细</h2><span class="nm">${s.numTrades} 笔交易${s.hasLegacy?' · 另含期初底仓 1 行':''}</span></div>
    ${realizedQuality}
    <div class="scroll"><table><thead><tr><th class="l">日期</th><th class="l">动作</th><th>数量</th><th>成交价</th><th>金额</th><th>持仓后</th><th>均价后</th><th>已实现</th></tr></thead>
-   <tbody>${rows}</tbody></table></div></div>
- </div>
- <div class="seg" data-seg="fib" hidden>`+renderFib(s)+`</div>
- <div class="seg" data-seg="journal" hidden>`+positionJournalEditor(s)+`</div>`;
- bindMarkers();segWire();bindCharts();updateCtx();wireJournalEditor(s);renderOptSec();fixThScope(document.getElementById('right'));armDraw(document.getElementById('right'));   // restoreSeg removed — URL is source of truth; renderOptSec replaces the MutationObserver
+   <tbody>${rows}</tbody></table></div></div>`;
+}
+const stockPanelRenderers={price:stockPricePanel,fin:financialStockDetailCard,tx:stockActivityPanel,fib:renderFib,journal:positionJournalEditor};
+function ensureStockPanel(seg){
+ const panel=document.querySelector('#right .seg[data-seg="'+seg+'"]'),s=findStock(sel);
+ if(!s||!panel||panel.dataset.loaded)return;
+ panel.innerHTML=stockPanelRenderers[seg](s);
+ panel.dataset.loaded='true';
+ fixThScope(panel);
+ if(seg==='price')bindMarkers();
+ if(seg==='journal')wireJournalEditor(s);
+}
+function renderDetail(seg){
+ if(sel==='__OV__'){renderOverview(seg);return;}
+ CHARTREG={};journalDraft=journalDrafts[sel]||null;
+ document.getElementById('insight').replaceChildren();
+ const s=findStock(sel),right=document.getElementById('right');
+ if(!s){right.replaceChildren();return;}
+ right.innerHTML=`${viewBarStock(s)}
+ ${s.held&&DATA.behavior?.decisionReplay&&s.sym!=='SPY'?`<button type="button" class="text-action" data-symbol="${esc(s.sym)}" onclick="reviewHolding(this.dataset.symbol)">用 ${esc(s.sym)} 做交易前复核 →</button>`:''}
+ <nav aria-label="个股分页" class="seg-rail-wrap"><div class="seg-rail"><button class="on" data-seg="price" title="价格曲线与你的买卖点">价格 · 操作</button><button data-seg="fin" title="FMP 财务质量、财报记录、下一财报风险与市场行为">财务状态</button><button data-seg="tx" title="逐笔交易明细">交易明细</button><button data-seg="fib" title="这只股票的斐波那契动能">斐波那契</button><button data-seg="journal" title="给这只持仓写下论点、计划与情绪（目标 <1 分钟）">日志</button></div></nav>
+ <div id="tool-source" class="tool-source" hidden></div>
+ ${VALID_SEG.stk.map(key=>`<div class="seg" data-seg="${key}" hidden></div>`).join('')}`;
+ segWire();bindCharts();renderOptSec();
 }
 function segWire(){const r=document.getElementById('right');
- r.querySelectorAll('.seg-rail,.ws-rail').forEach(rail=>rail.setAttribute('role','tablist'));
- r.querySelectorAll('.ws-rail button[data-ws]').forEach(b=>{const on=b.classList.contains('on');b.setAttribute('role','tab');b.setAttribute('aria-selected',on?'true':'false');b.tabIndex=on?0:-1;});
+ r.querySelectorAll('.seg-rail').forEach(rail=>rail.setAttribute('role','tablist'));
  r.querySelectorAll('.seg-rail button').forEach(b=>{
   const on=b.classList.contains('on');b.setAttribute('role','tab');b.setAttribute('aria-selected',on?'true':'false');b.tabIndex=on?0:-1;
   {const sg=b.dataset.seg,panel=r.querySelector('.seg[data-seg="'+sg+'"]');if(panel){const tid='segtab-'+sg,pid='segpanel-'+sg;b.id=tid;b.setAttribute('aria-controls',pid);panel.id=pid;panel.setAttribute('role','tabpanel');panel.setAttribute('aria-labelledby',tid);if(!panel.hasAttribute('tabindex'))panel.setAttribute('tabindex','0');}}
   b.onclick=()=>activateSeg(b.dataset.seg,{push:true});});}
-function restoreSeg(ctx){if(routeApplying)return;try{var want=localStorage.getItem('ptrak.seg.'+ctx);if(want)activateSeg(want,{push:false});}catch(e){}}
-function onboardStrip(){let done=false;try{done=localStorage.getItem('ptrak.onboard.v1')==='done';}catch(e){}if(done)return'';
- const j=(seg,t)=>`<span class="ib-lk" role="button" tabindex="0" style="margin-left:0" onclick="ovGo('${seg}')">${t}</span>`;
- return `<div id="onboard" class="note" style="margin-bottom:14px;padding:10px 13px;background:var(--panel);border:1px solid var(--line);border-radius:var(--r-card);line-height:1.7">
-   <b style="color:var(--accent)">从这里开始</b> · 想知道我赚了多少 → ${j('score','决策一览')} / ${j('nw','净值')}　|　财务/财报 → ${j('fin','财务状态')}　|　AI/半导体框架 → ${j('aisemi','AI半导体')}　|　QQQ/TQQQ 节奏 → ${j('qt','策略台')}　|　钱和风险集中在哪 → ${j('struct','结构')} / ${j('risk','风险')}　|　该不该调仓 → ${j('beh','行为决策')} / ${j('rebal','再平衡计划')}
-   <button type="button" class="microbtn" style="float:right;color:var(--mut)" onclick="try{localStorage.setItem('ptrak.onboard.v1','done')}catch(e){};var _o=document.getElementById('onboard-slot');if(_o)_o.innerHTML=onboardStrip()">不再显示 ✕</button></div>`;}
 /* ===== plain-language glossary: hover/tap any .gl term -> reuse the #tt tooltip ===== */
 const GLOSS={
  thesisCov:'论点覆盖率：写了买入逻辑的持仓 ÷ 全部持仓。没论点的仓位无法事后复盘，会拉低成熟度评分。',
@@ -6874,10 +8207,20 @@ function bindCharts(){
    tt.style.left=L+'px';tt.style.top=(e.clientY+14)+'px';
  }
  function clear(svg){const g=svg&&svg.querySelector('.xg');if(g)g.style.display='none';const host=svg&&svg.closest&&svg.closest('.card,.foldbody');if(host)host.querySelectorAll('svg.xh .xg').forEach(x=>x.style.display='none');if(!tt.classList.contains('gl-tt'))tt.style.display='none';}
- document.addEventListener('mousemove',e=>{const svg=e.target.closest&&e.target.closest('svg.xh');if(svg)place(svg,e);});
+ let hoverFrame=0,hoverEvent=null;
+ document.addEventListener('mousemove',e=>{
+  const svg=e.target.closest?.('svg.xh');
+  hoverEvent=svg?{svg,event:e}:null;
+  if(!hoverEvent||hoverFrame)return;
+  hoverFrame=requestAnimationFrame(()=>{
+   hoverFrame=0;
+   if(hoverEvent&&hoverEvent.svg.isConnected)place(hoverEvent.svg,hoverEvent.event);
+   hoverEvent=null;
+  });
+ });
  // touch: single tap pins the crosshair + readout (no touchmove — scroll/pinch untouched); tap outside clears via the .mk hider's svg guard
  document.addEventListener('touchstart',e=>{if(e.touches&&e.touches.length>1)return;const t=e.touches&&e.touches[0];if(!t)return;const svg=e.target.closest&&e.target.closest('svg.xh');if(svg&&!(e.target.closest&&e.target.closest('.mk')))place(svg,{clientX:t.clientX,clientY:t.clientY,target:e.target});},{passive:true});
- document.addEventListener('mouseout',e=>{const svg=e.target.closest&&e.target.closest('svg.xh');if(svg&&!svg.contains(e.relatedTarget))clear(svg);});
+ document.addEventListener('mouseout',e=>{const svg=e.target.closest&&e.target.closest('svg.xh');if(svg&&!svg.contains(e.relatedTarget)){hoverEvent=null;clear(svg);}});
  // Crosshair tracking on touchmove is desktop-only (hover-driven). On (pointer:coarse) devices the user can't see a line under their finger anyway, and a non-passive touchmove blocks page scroll + pinch-zoom.
  // Coarse-pointer users get tap-to-pin via the trade-marker handlers above; the chart's data still readable via the markers and the table view.
  const _coarsePtr=window.matchMedia&&window.matchMedia('(pointer:coarse)').matches;
@@ -6957,9 +8300,14 @@ document.getElementById('sort').onchange=e=>{sortKey=e.target.value;renderHoldin
 document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{
  document.querySelectorAll('.tabs button').forEach(x=>{const on=x===b;x.classList.toggle('on',on);x.setAttribute('aria-selected',on?'true':'false');x.tabIndex=on?0:-1;});
  filter=b.dataset.f;renderHoldingsList();rememberList();writeRoute(sel,activeSeg(),true);_tmLog({type:'filter',f:filter});});
-function _inTypingField(el){if(!el)return false;const tag=(el.tagName||'').toLowerCase();return tag==='input'||tag==='textarea'||el.isContentEditable;}
+function _inTypingField(el){if(!el)return false;const tag=(el.tagName||'').toLowerCase();return tag==='input'||tag==='textarea'||tag==='select'||el.isContentEditable;}
 document.addEventListener('keydown',e=>{
  const a=document.activeElement;
+ if(finder.open){
+  if(e.key==='Escape'){e.preventDefault();finder.close();}
+  return;
+ }
+ if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){e.preventDefault();openFinder();return;}
  if(a&&a.id==='search'){if(e.key==='Escape'){a.value='';q='';renderHoldingsList();rememberList();writeRoute(sel,activeSeg(),true);}return;}
  if(a&&a.classList&&a.classList.contains('ib-lk')&&(e.key==='Enter'||e.key===' ')){e.preventDefault();a.click();return;}
  // Esc-to-back — but: (1) defer to PINNED tooltips (glossary), not hover tooltips. (2) When focused on a textarea/input, Esc just blurs (don't yank trader out of a half-written journal thesis).
@@ -6969,10 +8317,10 @@ document.addEventListener('keydown',e=>{
    if(sel!=='__OV__')goBack();
    return;
  }
- if((e.key==='ArrowLeft'||e.key==='ArrowRight'||e.key==='Home'||e.key==='End')&&a&&a.parentElement&&a.parentElement.classList&&(a.parentElement.classList.contains('seg-rail')||a.parentElement.classList.contains('ws-rail')||a.parentElement.classList.contains('tabs'))){
+ if((e.key==='ArrowLeft'||e.key==='ArrowRight'||e.key==='Home'||e.key==='End')&&a&&a.parentElement&&a.parentElement.classList&&(a.parentElement.classList.contains('seg-rail')||a.parentElement.classList.contains('tabs'))){
    const bs=[...a.parentElement.querySelectorAll('button')].filter(x=>!x.hidden),i=Math.max(0,bs.indexOf(a));let ni=i;
    if(e.key==='ArrowRight')ni=(i+1)%bs.length;else if(e.key==='ArrowLeft')ni=(i-1+bs.length)%bs.length;else if(e.key==='Home')ni=0;else ni=bs.length-1;
-   const sib=bs[ni];if(sib){sib.click();const _ws=sib.dataset&&sib.dataset.ws,_nb=_ws&&document.querySelector('.ws-rail button[data-ws="'+_ws+'"]');(_nb||sib).focus();e.preventDefault();}return;}
+   const sib=bs[ni];if(sib){sib.click();sib.focus();e.preventDefault();}return;}
  // keyboard listbox on the holdings list: ArrowUp/Down/Home/End cycle row focus; Enter/Space already wired per-row
  if(a&&a.classList&&a.classList.contains('row')){
    if(e.key==='ArrowDown'||e.key==='ArrowUp'){const sib=e.key==='ArrowDown'?a.nextElementSibling:a.previousElementSibling;if(sib&&sib.classList&&sib.classList.contains('row')){sib.focus();e.preventDefault();}return;}
@@ -7043,8 +8391,7 @@ function renderQbar(){
  }catch(e){}
 }
 renderQbar();
-requestAnimationFrame(()=>document.body.classList.add('ready'));
-setTimeout(()=>document.body.classList.add('done'),1500);
+
 // Measure the REAL masthead height into --header-h (the CSS 84px/48px values are fallback guesses).
 // Every sticky offset (.left / .seg-rail / .viewbar / .ctx) derives from it, so the sticky stack
 // fuses to the actual header edge instead of leaving a content-leaking slit.
@@ -7069,11 +8416,11 @@ function renderOptSec(){   // append options-trading card (overview only) + univ
  const r=document.getElementById('right');
  if(!r||document.getElementById('optsec'))return;
  const d=document.createElement('div');d.id='optsec';
- d.innerHTML=`<div class="card note ref"><b>计算口径说明</b><br>
+ d.innerHTML=`<details class="card note ref"><summary>计算口径说明</summary>
  • 价格曲线为 Yahoo Finance 实际日收盘价；买卖点的 Y 轴为你的真实成交价。<br>
  • <b>未实现盈亏</b>采用券商最新 Portfolio CSV 实际数据（精确）。<br>
  • <b>已实现盈亏</b>用平均成本法在数据窗口内计算；标「含旧仓」的股票在数据起点前已有底仓，其成本按起点当日市场价估算，故为近似值。<br>
- • 数据窗口 ${D0} → ${D1}，可能并非完整开户记录。</div>`;
+ • 数据窗口 ${D0} → ${D1}，可能并非完整开户记录。</details>`;
  r.appendChild(d);
  fixThScope(d);
 }
@@ -7143,6 +8490,7 @@ def main():
     try:
         cur = parse_portfolio(portfolio)
         acct_extras = parse_account_extras(portfolio)
+        acct_extras = reconcile_unsettled_option_cash(acct_extras, opt_txns)
     except ValueError as exc:
         sys.exit(f"!! Portfolio parse failed: {exc}")
     strategy_tickers = {"QQQ", "TQQQ"}
@@ -7156,7 +8504,9 @@ def main():
     snapshot_asof = broker_snapshot_date(acct_extras.get("asOf"))
     if args.mark_to_market:
         latest_position_fact = max(txn_dmax, snapshot_asof or txn_dmax)
-        if target_asof < latest_position_fact:
+        if (target_asof < latest_position_fact
+                and not snapshot_can_use_prior_close(
+                    target_asof, txn_dmax, acct_extras.get("asOf"))):
             sys.exit(
                 "!! --as-of predates the current holdings/history snapshot; "
                 "historical holdings cannot be reconstructed from a later position export")
@@ -7171,7 +8521,7 @@ def main():
     start = min(price_start, strategy_start).isoformat()
     end = (datetime.date.fromisoformat(fetch_dmax) + datetime.timedelta(days=1)).isoformat()
     BENCH = ["^GSPC", "^IXIC"]   # S&P 500, NASDAQ Composite
-    prices = fetch_prices(sorted(set(tickers) | set(BENCH) | strategy_tickers), start, end, no_fetch=args.no_fetch)
+    prices = fetch_prices(sorted(set(tickers) | set(BENCH) | strategy_tickers | {"SPY"}), start, end, no_fetch=args.no_fetch)
     ohlc = fetch_ohlc(sorted(strategy_tickers), start, end, no_fetch=args.no_fetch)
 
     dmax = txn_dmax
@@ -7185,7 +8535,8 @@ def main():
         dmax = max(txn_dmax, price_dmax)
         price_as_of = price_dmax
         price_mode = "mark-to-market"
-        refreshed = mark_to_market(cur, prices, price_dmax)
+        refreshed = mark_to_market(
+            cur, prices, price_dmax, broker_price_asof=snapshot_asof)
         # A cache-only final render is the last step of the close orchestrator.
         # Exact requested closes are verified as-of data, not stale merely
         # because the renderer avoided a second network request.
@@ -7224,11 +8575,14 @@ def main():
     payload["aiSemiQuant"] = load_ai_semi_quant(artifact_dir, artifact_reference, artifact_health)
     payload["aiWatchlist"] = load_ai_watchlist(artifact_dir, artifact_reference, artifact_health)
     payload["aics"] = load_aics_payload(artifact_dir, artifact_reference, artifact_health)
+    payload["companyDeepDives"] = load_company_deep_dives(artifact_dir, artifact_reference, artifact_health)
+    payload["portfolioValuation"] = load_portfolio_valuation(artifact_dir, artifact_reference, artifact_health)
     payload["marketMass"] = load_market_mass_dashboard(artifact_dir, artifact_reference, artifact_health)
     payload["momentumTop3"] = load_momentum_top3(artifact_dir, artifact_reference, artifact_health)
     payload["financialStatus"] = load_financial_status(artifact_dir, artifact_reference, artifact_health)
     payload["closeVsIntraday"] = load_close_vs_intraday(artifact_dir, artifact_reference, artifact_health)
     payload["memoryFlow"] = load_memory_flow(artifact_dir, artifact_reference, artifact_health)
+    payload["memoryLeverage"] = load_memory_leverage(artifact_dir, artifact_reference, artifact_health)
     payload["artifactHealth"] = artifact_health
     payload["counterfactual"] = compact_counterfactual(payload.get("counterfactual"))
     _write_text_atomic_private(args.out, render_html(payload))
