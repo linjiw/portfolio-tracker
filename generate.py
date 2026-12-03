@@ -5815,31 +5815,31 @@ function repeatLabel(w){
  const strength={leading:'标的领先 SPY',lagging:'标的落后于 SPY',inline:'标的与 SPY 同步'};
  return `市场${replayMarkets[w.market]}、${strength[w.relative]}时${replaySide[w.side]}`;
 }
-function repeatEffect(w){
- const size=Math.abs(w.medianCostPp).toFixed(2);
- return w.side==='BUY'?`买入标的随后跑输 SPY ${size} 个百分点`:`卖出标的随后跑赢 SPY ${size} 个百分点`;
-}
 function walkResult(s,side){
  if(!s)return '';
- const freq=`逐日回放 · ${s.covered} 笔可判断的交易中触发 ${s.fired} 笔`;
- if(!s.fired)return freq+'。没有已触发样本可衡量效果。';
+ const freq=`过滤后 · ${s.covered} 笔可判断的交易中显示 ${s.fired} 笔提醒`;
+ if(!s.fired)return freq+'。暂无可衡量的提醒结果。';
  const alternative=side==='BUY'?'改买 SPY':'继续持有（对照为改买 SPY）';
- const effect=s.measured?`到期 ${s.measured} 笔，${alternative}改善 ${s.helped}、变差 ${s.hurt}、持平 ${s.tied}。按日中位差 ${ppf(s.medianGainPp)}。`:'尚无完整五日结果。';
+ const effect=s.measured?`到期 ${s.measured} 笔，${alternative}改善 ${s.helped}、变差 ${s.hurt}、持平 ${s.tied}。在 ${s.measuredDates} 个已到期日期上，平均差 ${ppf(s.meanGainPp)}，中位差 ${ppf(s.medianGainPp)}。`:'尚无完整五日结果。';
  return `${freq}（${s.firedDates} 个日期）。${effect}${s.pending?`待到期 ${s.pending} 笔。`:''}${s.missing?`缺结果行情 ${s.missing} 笔。`:''}`;
+}
+function priorTestText(test){
+ if(!test?.dates)return '候选提醒尚无已到期的回放记录';
+ return `先前已到期 ${test.trades} 笔、${test.dates} 个日期 · 平均 ${ppf(test.meanGainPp)} · 中位 ${ppf(test.medianGainPp)}`;
 }
 function walkLog(w){
  const scope=w?` data-side="${esc(w.side)}" data-market="${esc(w.market)}" data-relative="${esc(w.relative)}"`:'';
- return `<details class="replay-detail walk-log"${scope} ontoggle="if(this.open&&!this.dataset.ready)renderWalkLog(this)"><summary>${w?'查看此情境的逐日记录':'查看全部逐日交易与触发记录'}</summary><div class="walk-controls"><label>显示 <select onchange="renderWalkLog(this.closest('.walk-log'),0)"><option value="all"${w?' selected':''}>全部交易</option><option value="fired"${w?'':' selected'}>仅已触发</option></select></label><div><button type="button" class="text-action" data-step="-1" aria-label="上一页" onclick="walkPage(this)">←</button> <span role="status"></span> <button type="button" class="text-action" data-step="1" aria-label="下一页" onclick="walkPage(this)">→</button></div></div><div class="walk-rows"></div></details>`;
+ return `<details class="replay-detail walk-log"${scope} ontoggle="if(this.open&&!this.dataset.ready)renderWalkLog(this)"><summary>${w?'查看此情境的逐日记录':'查看全部逐日交易与触发记录'}</summary><div class="walk-controls"><label>显示 <select onchange="renderWalkLog(this.closest('.walk-log'),0)"><option value="all"${w?' selected':''}>全部交易</option><option value="shown"${w?'':' selected'}>只看会显示的提醒</option><option value="hidden">只看被隐藏的候选</option></select></label><div><button type="button" class="text-action" data-step="-1" aria-label="上一页" onclick="walkPage(this)">←</button> <span role="status"></span> <button type="button" class="text-action" data-step="1" aria-label="下一页" onclick="walkPage(this)">→</button></div></div><div class="walk-rows"></div></details>`;
 }
 function walkPage(b){
  const el=b.closest('.walk-log');renderWalkLog(el,Number(el.dataset.page)+Number(b.dataset.step));
 }
 function renderWalkLog(el,page=0){
- const m=DATA.behavior.decisionReplay,scope=el.dataset,onlyFired=el.querySelector('select').value==='fired',rows=[];
+ const m=DATA.behavior.decisionReplay,scope=el.dataset,filter=el.querySelector('select').value,rows=[];
  for(const day of m.walkForward.days){
   for(const r of day.trades){
    if(scope.side&&(r.side!==scope.side||r.market!==scope.market||r.relative!==scope.relative))continue;
-   if(!onlyFired||r.fired)rows.push([day,r]);
+   if(filter==='all'||(filter==='shown'&&r.shown)||(filter==='hidden'&&r.fired&&!r.shown))rows.push([day,r]);
   }
  }
  const size=20,pages=Math.ceil(rows.length/size);
@@ -5849,32 +5849,37 @@ function renderWalkLog(el,page=0){
  el.querySelector('[data-step="1"]').disabled=page+1>=pages;
  const body=rows.slice(page*size,page*size+size).map(([d,r])=>{
   const chosen=d.selected[r.side];
-  const state=!r.market?'交易前行情不足':r.fired?'触发':chosen?'其他情境入选':'尚无情境达标';
-  const prior=chosen?`当时入选 · ${esc(replayMarkets[chosen.market])} / ${esc(replayStrength[chosen.relative])} · ${chosen.dateCount} 个已到期日 · 中位成本 ${ppf(chosen.medianCostPp)}`:'';
+  const state=!r.market?'交易前行情不足':r.shown?'显示提醒':r.fired?(chosen?.priorTest?.status==='nonpositive'?'隐藏 · 回放收益未达标':'隐藏 · 已到期日期不足'):chosen?'其他情境入选':'暂无候选';
+  const prior=chosen?`原候选 · ${esc(replayMarkets[chosen.market])} / ${esc(replayStrength[chosen.relative])} · ${chosen.dateCount} 个已到期日 · 中位成本 ${ppf(chosen.medianCostPp)}`:'';
   const outcome=r.outcome==='pending'?'待到期':r.outcome==='missing'?'缺收盘价':`${pct(r.stock5)} / ${pct(r.spy5)}`;
-  return `<tr><th scope="row">${esc(d.date)}<small>已知至 ${esc(d.knownThrough||'—')}</small></th><td>${esc(r.symbol)} · ${replaySide[r.side]}<small>${r.market?`${replayMarkets[r.market]} / ${replayStrength[r.relative]}`:'—'}${r.twoSided?' · 同日双向':''}</small></td><td><b>${state}</b>${prior?`<small>${prior}</small>`:''}</td><td>${outcome}${r.exit?`<small>截至 ${esc(r.exit)}</small>`:''}</td><td>${r.fired?(r.gainPp==null?outcome:ppf(r.gainPp)):'—'}</td></tr>`;
+  const benefit=r.gainPp==null?outcome:ppf(r.gainPp);
+  const effect=r.fired?`${benefit}${r.shown?'':'<small>候选试算 · 已隐藏</small>'}`:'—';
+  return `<tr><th scope="row">${esc(d.date)}<small>已知至 ${esc(d.knownThrough||'—')}</small></th><td>${esc(r.symbol)} · ${replaySide[r.side]}<small>${r.market?`${replayMarkets[r.market]} / ${replayStrength[r.relative]}`:'—'}${r.twoSided?' · 同日双向':''}</small></td><td><b>${state}</b>${r.fired?`<small>${esc(priorTestText(chosen.priorTest))}</small>`:''}${prior?`<small>${prior}</small>`:''}</td><td>${outcome}${r.exit?`<small>截至 ${esc(r.exit)}</small>`:''}</td><td>${effect}</td></tr>`;
  }).join('');
  const host=el.querySelector('.walk-rows');
- host.innerHTML=body?`<div class="scroll"><table><thead><tr><th>交易日</th><th>拟做交易</th><th>当时的提醒</th><th>随后 5 日 · 标的 / SPY</th><th>遵循提醒的差额</th></tr></thead><tbody>${body}</tbody></table></div>`:'<p class="note">这组交易没有触发记录。</p>';
+ host.innerHTML=body?`<div class="scroll"><table><thead><tr><th>交易日</th><th>拟做交易</th><th>当时的提醒</th><th>随后 5 日 · 标的 / SPY</th><th>模拟五日差额</th></tr></thead><tbody>${body}</tbody></table></div>`:'<p class="note">当前筛选没有交易记录。</p>';
  fixThScope(host);
 }
 function walkMethod(){
- return '<details class="replay-detail"><summary>回放方法与数据限制</summary><p class="note">回放全程固定使用当前门槛。每个交易日开盘前，仅用前一交易日收盘时已到期的五日结果，重新选出买、卖各一条提醒。同日各笔使用同一排名。同标的同方向成交按日合并。同日成交没有盘中时间顺序。双向交易分别检查两个方向，其结果不用于训练。历史使用现有复权行情，可能包含后续数据修订。</p><p class="note">买入提醒的假设是把同样金额投入 SPY。卖出提醒的假设是继续持有原标的，对照为卖出并改持 SPY。以交易日收盘到第五个交易日收盘计算。正差表示遵循提醒更有利。按日中位差先合并同日交易，窗口可能重叠，未计税费和实际成交价。每笔独立比较，假设之后的成交序列不变。</p></details>';
+ const minimum=DATA.behavior.decisionReplay.walkForward.displayRule.minCompletedDates;
+ return `<details class="replay-detail"><summary>回放方法与数据限制</summary><p class="note">回放全程固定使用当前门槛。每个交易日开盘前，仅用前一交易日收盘时已到期的五日结果，重新选出买、卖各一条提醒。每笔先匹配一个候选。只用同方向、同市场与相对走势的候选此前实际模拟触发且已经到期的结果。至少 ${minimum} 个交易日期、按日平均和中位收益差都大于零才显示提醒。隐藏的候选继续记录结果。同日各笔使用同一判断。同标的同方向成交按日合并。同日成交没有盘中时间顺序。双向交易分别检查两个方向，其结果不用于训练。历史使用现有复权行情，可能包含后续数据修订。</p><p class="note">买入提醒的假设是把同样金额投入 SPY。卖出提醒的假设是继续持有原标的，对照为卖出并改持 SPY。以交易日收盘到第五个交易日收盘计算。正差表示遵循提醒更有利。按日中位差先合并同日交易，窗口可能重叠，未计税费和实际成交价。每笔独立比较，假设之后的成交序列不变。</p></details>`;
 }
 function walkArchive(model){
  const walk=model.walkForward;
- if(!walk)return '';
- const sides=['BUY','SELL'].map(side=>{
-  const s=walk.bySide[side];
-  return `<p class="note"><b>${replaySide[side]}</b> · ${esc(walkResult(s,side))} 共 ${s.decisions} 笔，${s.decisions-s.covered} 笔缺少交易前行情。</p>`;
- }).join('');
- const prior=walk.triggeredPatterns.map(w=>`<section class="walk-setup"><h4>${esc(repeatLabel(w))}</h4><p class="note">${esc(walkResult(w.replay,w.side))}</p>${walkLog(w)}</section>`).join('');
- return `<details class="replay-detail walk-archive"><summary>逐日回放 · 当时会触发的提醒</summary>${sides}${walkMethod()}${walkLog(null)}${prior?`<details class="replay-detail"><summary>按曾触发的情境查看</summary>${prior}</details>`:''}</details>`;
+ if(!walk?.shownTotal)return '';
+ const total=walk.shownTotal;
+ const comparison=['BUY','SELL'].map(side=>[walk.bySide[side],walk.shownBySide[side]].map((s,i)=>
+  `<tr><th scope="row">${replaySide[side]} · ${i?'过滤后':'原候选'}</th><td>${s.fired} / ${s.covered}</td><td>${s.helped} / ${s.hurt} / ${s.tied}</td><td>${ppf(s.meanGainPp)} / ${ppf(s.medianGainPp)}</td><td>${s.pending} / ${s.missing}</td></tr>`).join('')).join('');
+ const prior=walk.triggeredPatterns.map(w=>`<section class="walk-setup"><h4>${esc(repeatLabel(w))}</h4><p class="note">${esc(walkResult(w.shownReplay,w.side))}</p>${walkLog(w)}</section>`).join('');
+ return `<details class="replay-detail walk-archive"><summary>逐日回放 · 会显示 ${total.fired} 笔提醒${total.measured?` · 五日平均差 ${ppf(total.meanGainPp)}`:''}</summary>
+ <p class="note">共 ${total.decisions} 笔交易，${total.covered} 笔有完整交易前行情。${total.measured} 笔提醒已到期，改善 ${total.helped}、变差 ${total.hurt}、持平 ${total.tied}。平均差与中位差按交易日等权。</p>
+ <div class="scroll"><table><thead><tr><th>方向与规则</th><th>提醒 / 可判断</th><th>改善 / 变差 / 持平</th><th>平均差 / 中位差</th><th>待到期 / 缺价格</th></tr></thead><tbody>${comparison}</tbody></table></div>
+ ${walkLog(null)}${prior?`<details class="replay-detail"><summary>按历史候选情境查看</summary>${prior}</details>`:''}${walkMethod()}</details>`;
 }
 function repeatEvidence(model,w){
  const rule=model.warningRule;
  const rows=w.evidence.map(d=>'<tbody>'+d.trades.map((t,i)=>`<tr>${i===0?`<th scope="rowgroup" rowspan="${d.trades.length}">${esc(d.date)}<br><small>→ ${esc(d.exit)}</small></th>`:''}<td>${esc(t.symbol)}</td><td>${pct(t.stock5)}</td><td>${pct(t.spy5)}</td><td>${ppf(t.excess)}</td>${i===0?`<td rowspan="${d.trades.length}">${ppf(d.costPp)}</td>`:''}</tr>`).join('')+'</tbody>').join('');
- const walk=w.replay?`${walkLog(w)}${walkMethod()}`:'';
+ const walk=w.shownReplay?`${walkLog(w)}${walkMethod()}`:'';
  return `${walk}<details class="replay-detail"><summary>全历史筛选样本 · ${w.dateCount} 个交易日</summary><p class="note">${w.adverseDates} / ${w.dateCount} 个交易日对该动作不利。共 ${w.classifiedCount} 次同类决定，${w.measuredCount} 次有完整的五日收盘价。从最早日期依次选取不重叠窗口，共 ${w.nonOverlapping} 个，中位机会成本为 ${ppf(w.nonOverlappingMedianPp)}。</p>
  <div class="scroll"><table><thead><tr><th>交易日 → 观察截止</th><th>标的</th><th>标的 5 日</th><th>SPY 5 日</th><th>标的减 SPY</th><th>当日机会成本</th></tr></thead>${rows}</table></div>
  <p class="note">正机会成本表示${w.side==='BUY'?'同期买入 SPY 的涨幅更高':'继续持有原标的的涨幅高于改持 SPY'}。同日多笔先取中位数，再取各日期中位数。对照假设在收盘时调整，实际成交价、仓位、税费和卖款去向均未纳入。</p>
@@ -5885,11 +5890,11 @@ function repeatPricesReady(model,c,now=Date.now()){
 }
 function verifiedRepeat(model,symbol,side,context){
  const w=model.worstRepeats?.[side];
- if(!w||!repeatPricesReady(model,context)||w.market!==context.market||w.relative!==context.relative)return null;
+ if(w?.priorTest?.status!=='pass'||!repeatPricesReady(model,context)||w.market!==context.market||w.relative!==context.relative)return null;
  return side==='SELL'&&!findStock(symbol)?.held?null:w;
 }
 function repeatDisclosure(w,summary,kind){
- return `<details class="replay-detail ${kind}" data-repeat-side="${esc(w.side)}" ontoggle="mountRepeatEvidence(this)"><summary>${esc(summary)}${kind==='repeat-history'&&w.replay?`<small class="walk-result">${esc(walkResult(w.replay,w.side))}</small>`:''}</summary><div></div></details>`;
+ return `<details class="replay-detail ${kind}" data-repeat-side="${esc(w.side)}" ontoggle="mountRepeatEvidence(this)"><summary>${esc(summary)}${kind==='repeat-history'&&w.shownReplay?`<small class="walk-result">${esc(walkResult(w.shownReplay,w.side))}</small>`:''}</summary><div></div></details>`;
 }
 function mountRepeatEvidence(el){
  const target=el.lastElementChild;
@@ -5899,12 +5904,13 @@ function mountRepeatEvidence(el){
  fixThScope(target);
 }
 function historicalRepeats(model){
- if(!model?.warningRule)return '<p class="note">更新交易回放后可查看历史对照。</p>';
- return ['BUY','SELL'].map(side=>{
-  const w=model.worstRepeats[side];
-  if(!w)return `<p class="note">${replaySide[side]} · 暂无达到样本与机会成本门槛的情境。</p>`;
-  return repeatDisclosure(w,`${repeatLabel(w)} · 中位机会成本 ${w.medianCostPp.toFixed(2)} 个百分点 · ${w.adverseDates}/${w.dateCount} 日不利`,'repeat-history');
- }).join('')+walkArchive(model);
+ if(!model?.walkForward?.displayRule)return '<p class="note">重新生成仪表盘后可查看过滤后的提醒。</p>';
+ const candidates=Object.values(model.worstRepeats);
+ const passed=candidates.filter(w=>w.priorTest?.status==='pass');
+ const hidden=candidates.filter(w=>w.priorTest?.status!=='pass');
+ const eligible=passed.map(w=>repeatDisclosure(w,repeatLabel(w)+' · '+priorTestText(w.priorTest),'repeat-history')).join('');
+ const audit=hidden.map(w=>repeatDisclosure(w,`${repeatLabel(w)} · ${w.priorTest?.status==='nonpositive'?'收益未达标':'已到期日期不足'} · ${priorTestText(w.priorTest)}`,'repeat-hidden')).join('');
+ return (eligible||'<p class="note">当前没有通过回放检验的交易提醒。</p>')+walkArchive(model)+(audit?`<details class="replay-detail"><summary>查看当前隐藏的候选（${hidden.length}）</summary>${audit}</details>`:'');
 }
 function expireRepeat(){
  const model=DATA.behavior?.decisionReplay;
@@ -5935,7 +5941,7 @@ function replayBody(model,symbol,side){
  const question=warning?(side==='BUY'?'哪项证据足以支持你在这个情境下买入？':'这次卖出要减少的具体风险是什么？'):!c?'当前缺少同日收盘价。先核对行情，再记录判断。':model.warningRule&&!repeatPricesReady(model,c)?'用于匹配的行情尚未就绪或已过期，刷新收盘数据后再复核。':isFund?(side==='SELL'?'减仓后，你希望减少哪一类敞口？其他持仓还承担多少相同风险？':'增加这只基金后，已有持仓里有多少相同的行业或指数敞口？'):side==='SELL'?'如果没有这笔持仓，今天哪项证据会改变你对它的估值？':c.relative==='leading'?'如果接下来股价不再跑赢大盘，哪项经营证据仍支持买入？':c.relative==='lagging'?'哪项经营证据支持加仓？什么变化会让这次判断失效？':'这次买入依赖大盘上涨，还是公司自身的经营变化？';
  return `<div class="replay-grid"><section><h3>市场环境</h3><strong>${c?esc(replayMarkets[c.market]):'缺少行情'}</strong><p>SPY · 近 20 日 ${c?pct(c.market20):'—'}</p></section><section><h3>${esc(symbol)} 相对走势</h3><strong>${c?ppf(c.excess5):'—'}</strong><p>近 5 日 · 标的 ${c?pct(c.stock5):'—'} / SPY ${c?pct(c.market5):'—'}</p>${micro?`<p>${micro}</p>`:(isFund?`<p>敞口类型 · ${esc(stock.assetClass)}</p>`:'')}</section><section><h3>你在同类情境${esc(replaySide[side])}后</h3><strong>${lesson}</strong><p>${match?.evaluatedDates??0} 个已观察日期 · 随后 5 日相对 SPY 中位数</p></section></div>
  <div class="replay-question${warning?' repeat-warning':''}"><div><strong>${warning?'交易前提醒 · '+esc(repeatLabel(warning)):'下决定前'}</strong>
- ${warning?`<p>${esc(repeatEffect(warning))}（5 日中位数）。${warning.adverseDates}/${warning.dateCount} 个日期出现这个方向。</p>${warning.replay?`<small class="walk-result">${esc(walkResult(warning.replay,warning.side))}</small>`:''}`:''}<p>${esc(question)}</p>${recorded?`<small>${recorded}</small>`:''}</div><button type="button" class="text-action" data-symbol="${esc(symbol)}" onclick="stockGo(this.dataset.symbol,'journal')">${entry.updatedAt?'查看交易计划':'写下交易计划'} →</button>${warning?repeatDisclosure(warning,'查看这条提醒的逐笔证据','repeat-proof'):''}</div>
+ ${warning?`<p>${side==='BUY'?'同额改买 SPY':'继续持有原标的，相对改买 SPY'}的五日差额 · ${esc(priorTestText(warning.priorTest))}。</p>${warning.shownReplay?`<small class="walk-result">${esc(walkResult(warning.shownReplay,warning.side))}</small>`:''}`:''}<p>${esc(question)}</p>${recorded?`<small>${recorded}</small>`:''}</div><button type="button" class="text-action" data-symbol="${esc(symbol)}" onclick="stockGo(this.dataset.symbol,'journal')">${entry.updatedAt?'查看交易计划':'写下交易计划'} →</button>${warning?repeatDisclosure(warning,'查看这条提醒的逐笔证据','repeat-proof'):''}</div>
  <details class="replay-detail"><summary>历史对照与计算口径</summary>${historicalRepeats(model)}<h3>当前情境的最近交易</h3>${replayLessons(model,match)}${replayMethod(model)}</details>`;
 }
 function decisionReplayCard(){
@@ -5952,7 +5958,7 @@ function decisionReplayCard(){
 function recurringDecisionCard(){
  const model=DATA.behavior?.decisionReplay;
  if(!model)return '';
- return `<section class="card"><div class="dh"><h2 class="t">历史上机会成本最高的决定</h2><button class="text-action" type="button" onclick="ovGo('score')">交易前复核 →</button></div>${historicalRepeats(model)}<details class="replay-detail"><summary>样本范围</summary>${replayMethod(model)}</details></section>`;
+ return `<section class="card"><div class="dh"><h2 class="t">交易提醒与回放</h2><button class="text-action" type="button" onclick="ovGo('score')">交易前复核 →</button></div>${historicalRepeats(model)}<details class="replay-detail"><summary>样本范围</summary>${replayMethod(model)}</details></section>`;
 }
 
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)expireRepeat();});

@@ -166,7 +166,7 @@ def test_replay_prefix_is_invariant_to_future_prices_and_checks_both_observed_si
     end=build_decision_replay(stocks, prices, days[93])
     prefix=build_decision_replay(list(reversed(stocks)), prices, days[85])
     def decisions(model):
-        return [(d['knownThrough'],d['selected'],[(r['symbol'],r['side'],r['fired']) for r in d['trades']])
+        return [(d['knownThrough'],d['selected'],[(r['symbol'],r['side'],r['fired'],r['shown']) for r in d['trades']])
                 for d in model['walkForward']['days']]
     assert decisions(prefix)==decisions(end)
     buy,sell=end['walkForward']['days'][-1]['trades']
@@ -189,3 +189,54 @@ def test_unfinished_close_and_missing_benchmark_sessions_never_shift_outcomes():
     final=build_decision_replay([trade],prices,days[31])
     r=final['walkForward']['days'][0]['trades'][0]
     assert r['exit']==days[30] and r['excess']==20
+
+
+def test_display_test_requires_three_completed_dates_and_both_measures_positive():
+    from scripts.decision_replay import _display_test
+
+    def snapshot(daily):
+        rows = [dict(date=str(i), fired=True, outcome='measured', gainPp=gain)
+                for i, gains in enumerate(daily) for gain in gains]
+        return _display_test(rows)
+
+    assert snapshot([])['status'] == 'insufficient'
+    assert snapshot([[2] * 12, [3]])['status'] == 'insufficient'
+    assert snapshot([[-15], [1], [2]])['status'] == 'nonpositive'
+    assert snapshot([[15], [-1], [-2]])['status'] == 'nonpositive'
+    assert snapshot([[-3], [1], [2]])['status'] == 'nonpositive'
+    stats = snapshot([[3] * 10, [1], [-2]])
+    assert stats == dict(status='pass', dates=3, trades=12, meanGainPp=.666667, medianGainPp=1)
+
+
+def test_filtered_replay_uses_prior_shadow_firings_and_separates_displayed_results():
+    from scripts.decision_replay import _filter_replay
+
+    first = dt.date(2026, 3, 2)
+    def make_day(i, proposals):
+        date = first + dt.timedelta(weeks=i)
+        trades = []
+        for side, gain, exit_offset in proposals:
+            trades.append(dict(date=date.isoformat(), side=side, market='down', relative='inline', fired=True,
+                               gainPp=gain, outcome='measured' if gain is not None else 'pending',
+                               exit=(date+dt.timedelta(days=exit_offset)).isoformat() if gain is not None else None))
+        return dict(date=date.isoformat(), knownThrough=(date-dt.timedelta(days=3)).isoformat(), trades=trades,
+                    selected={s: dict(market='down', relative='inline') for s in ('BUY', 'SELL')})
+
+    # The third positive exit is on day 3 itself. Its close first becomes usable on day 4.
+    days = [make_day(i,[('BUY',2,4)]) for i in range(2)]
+    days += [make_day(2,[('BUY',2,7)]), make_day(3,[('BUY',None,0)]),
+             make_day(4,[('BUY',-20,4),('BUY',-10,4),('SELL',2,4)]),
+             make_day(5,[('BUY',2,4)])]
+    warnings = {s:dict(side=s, market='down', relative='inline') for s in ('BUY','SELL')}
+    replay = dict(days=days,bySide={'BUY':{},'SELL':{}},triggeredPatterns=[])
+    _filter_replay(replay,warnings,(first+dt.timedelta(weeks=6)).isoformat())
+
+    assert [sum(r['shown'] for r in d['trades']) for d in days] == [0,0,0,0,2,0]
+    assert days[3]['selected']['BUY']['priorTest']['dates'] == 2
+    assert days[4]['selected']['BUY']['priorTest']['dates'] == 3
+    assert days[5]['selected']['BUY']['priorTest']['status'] == 'nonpositive'
+    assert warnings['BUY']['priorTest']['dates'] == 5  # includes last hidden trade after it matures
+    assert warnings['SELL']['priorTest']['status'] == 'insufficient'
+    score = replay['shownTotal']
+    assert (score['fired'],score['hurt'],score['measuredDates'],score['meanGainPp']) == (2,2,1,-15)
+    assert warnings['BUY']['shownReplay'] == replay['shownBySide']['BUY']

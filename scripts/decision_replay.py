@@ -1,14 +1,17 @@
 """Describe repeat trading decisions using only closes available before each trade."""
 import datetime as dt
-from collections import defaultdict
+from collections import defaultdict, deque
 from math import isfinite
-from statistics import median
+from statistics import fmean, median
 
 from scripts.us_equity_sessions import ET, market_session
 
 
 # Rank five-session opportunity cost only after repeated adverse trade dates.
 WARNING_RULE = {"minDates": 8, "minNonOverlapping": 3, "minMedianCostPp": 0.5}
+
+
+MIN_TEST_DATES = 3
 
 
 def _rank(warning):
@@ -91,20 +94,23 @@ def _last_close(as_of, observed_at):
         day -= dt.timedelta(days=1)
 
 
-def _replay_score(rows):
-    fired = [r for r in rows if r["fired"]]
+def _replay_score(rows, flag="fired"):
+    fired = [r for r in rows if r[flag]]
     by_date = defaultdict(list)
     gains = []
     for row in fired:
         if row.get("gainPp") is not None:
             gains.append(row["gainPp"])
             by_date[row["date"]].append(row["gainPp"])
+    daily = [median(values) for values in by_date.values()]
     return {"decisions": len(rows), "covered": sum(r.get("market") is not None for r in rows),
             "fired": len(fired), "firedDates": len({r["date"] for r in fired}), "measured": len(gains),
             "helped": sum(v > 0 for v in gains), "hurt": sum(v < 0 for v in gains),
             "tied": sum(v == 0 for v in gains), "pending": sum(r["outcome"] == "pending" for r in fired),
             "missing": sum(r["outcome"] == "missing" for r in fired),
-            "medianGainPp": round(median(median(v) for v in by_date.values()), 3) if gains else None}
+            "measuredDates": len(daily),
+            "meanGainPp": round(fmean(daily), 6) if daily else None,
+            "medianGainPp": round(median(daily), 6) if daily else None}
 
 
 def _walk_forward(groups, journal, previous):
@@ -154,6 +160,60 @@ def _walk_forward(groups, journal, previous):
                  for (side, regime, strength), stats in sorted(scores.items()) if stats["fired"]]
     return {"days": timeline, "bySide": {s: _replay_score(rows) for s, rows in by_side.items()},
             "triggeredPatterns": triggered}, scores
+
+
+def _display_test(completed):
+    # Only shadow firings with a known exit reach this function. Hidden candidates
+    # keep accumulating evidence, so an initially untested setup can qualify later.
+    score = _replay_score(completed)
+    dates, mean, midpoint = score["measuredDates"], score["meanGainPp"], score["medianGainPp"]
+    status = ("insufficient" if dates < MIN_TEST_DATES else
+              "pass" if mean > 0 and midpoint > 0 else "nonpositive")
+    return {"status": status, "dates": dates, "trades": score["measured"],
+            "meanGainPp": mean, "medianGainPp": midpoint}
+
+
+def _filter_replay(replay, warnings, close_as_of):
+    """Replay the display decision separately from the original candidate selector."""
+    rows = [row for day in replay["days"] for row in day["trades"]]
+    arrivals = deque(sorted((r for r in rows if r["fired"] and r.get("gainPp") is not None),
+                            key=lambda r: r["exit"]))
+    closed = defaultdict(list)
+    tests = {}
+    empty = _display_test([])
+
+    def advance(cutoff):
+        changed = set()
+        while arrivals and cutoff and arrivals[0]["exit"] <= cutoff:
+            r = arrivals.popleft()
+            key = (r["side"], r["market"], r["relative"])
+            closed[key].append(r)
+            changed.add(key)
+        for key in changed:
+            tests[key] = _display_test(closed[key])
+
+    for day in replay["days"]:
+        advance(day["knownThrough"])
+        for side, candidate in day["selected"].items():
+            key = (side, candidate["market"], candidate["relative"])
+            candidate["priorTest"] = tests.get(key, empty)
+        for row in day["trades"]:
+            row["shown"] = row["fired"] and day["selected"][row["side"]]["priorTest"]["status"] == "pass"
+
+    # The next proposal can use all outcomes already available at the saved close,
+    # including ones that matured after the last historical trade.
+    advance(close_as_of)
+    by_setup = defaultdict(list)
+    for r in rows:
+        by_setup[(r["side"], r.get("market"), r.get("relative"))].append(r)
+    for w in [*warnings.values(), *replay["triggeredPatterns"]]:
+        key = (w["side"], w["market"], w["relative"])
+        w["priorTest"] = tests.get(key, empty)
+        w["shownReplay"] = _replay_score(by_setup[key], "shown")
+    replay["displayRule"] = {"minCompletedDates": MIN_TEST_DATES}
+    replay["shownTotal"] = _replay_score(rows, "shown")
+    replay["shownBySide"] = {side: _replay_score([r for r in rows if r["side"] == side], "shown")
+                             for side in replay["bySide"]}
 
 
 def build_decision_replay(stocks, prices, as_of, *, observed_at=None):
@@ -241,6 +301,7 @@ def build_decision_replay(stocks, prices, as_of, *, observed_at=None):
     warnings = _worst_repeats(groups)
     for side, w in warnings.items():
         w["replay"] = scores[side, w["market"], w["relative"]]
+    _filter_replay(replay, warnings, close_as_of)
     day = dt.date.fromisoformat(close_as_of)
     session = market_session(day)
     next_day = day + dt.timedelta(days=1)
