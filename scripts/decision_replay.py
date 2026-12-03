@@ -4,11 +4,15 @@ from collections import defaultdict
 from math import isfinite
 from statistics import median
 
-from scripts.us_equity_sessions import market_session
+from scripts.us_equity_sessions import ET, market_session
 
 
 # Rank five-session opportunity cost only after repeated adverse trade dates.
 WARNING_RULE = {"minDates": 8, "minNonOverlapping": 3, "minMedianCostPp": 0.5}
+
+
+def _rank(warning):
+    return warning["medianCostPp"], warning["dateCount"]
 
 
 def _worst_repeats(groups):
@@ -39,7 +43,7 @@ def _worst_repeats(groups):
             continue
         # Outcomes first, then date coverage, then the stable alphabetical setup order.
         previous = worst.get(side)
-        if previous and (midpoint, len(days)) <= (previous["medianCostPp"], previous["dateCount"]):
+        if previous and (midpoint, len(days)) <= _rank(previous):
             continue
         worst[side] = {"market": regime, "relative": relative, "side": side, "medianCostPp": midpoint,
                        "dateCount": len(days), "adverseDates": adverse, "nonOverlapping": len(independent),
@@ -75,15 +79,100 @@ def _context(series, market, days, i):
             "market5": round(index, 2), "excess5": round(relative, 2), "market": regime, "relative": strength}
 
 
-def build_decision_replay(stocks, prices, as_of):
-    """A unit of observation is one symbol, side and US session across all accounts."""
+def _last_close(as_of, observed_at):
+    day = dt.date.fromisoformat(as_of)
+    instant = dt.datetime.fromisoformat(observed_at).astimezone(ET) if observed_at else None
+    if instant:
+        day = min(day, instant.date())
+    while True:
+        session = market_session(day)
+        if session["open"] and (not instant or dt.datetime.fromisoformat(session["closeAt"]) <= instant):
+            return day.isoformat()
+        day -= dt.timedelta(days=1)
+
+
+def _replay_score(rows):
+    fired = [r for r in rows if r["fired"]]
+    by_date = defaultdict(list)
+    gains = []
+    for row in fired:
+        if row.get("gainPp") is not None:
+            gains.append(row["gainPp"])
+            by_date[row["date"]].append(row["gainPp"])
+    return {"decisions": len(rows), "covered": sum(r.get("market") is not None for r in rows),
+            "fired": len(fired), "firedDates": len({r["date"] for r in fired}), "measured": len(gains),
+            "helped": sum(v > 0 for v in gains), "hurt": sum(v < 0 for v in gains),
+            "tied": sum(v == 0 for v in gains), "pending": sum(r["outcome"] == "pending" for r in fired),
+            "missing": sum(r["outcome"] == "missing" for r in fired),
+            "medianGainPp": round(median(median(v) for v in by_date.values()), 3) if gains else None}
+
+
+def _walk_forward(groups, journal, previous):
+    # Each completed label arrives at its exit close. All proposed trades on a date
+    # see one frozen ranking, including both sides when intraday ordering is unknown.
+    arrivals = [(e["exit"], key, e) for key, events in groups.items() for e in events if e["excess"] is not None]
+    arrivals.sort(key=lambda item: item[0])
+    available = defaultdict(list)
+    qualified = {}
+    cursor = 0
+    timeline = []
+    by_setup = defaultdict(list)
+    by_side = {"BUY": [], "SELL": []}
+    for day, rows in sorted(journal.items()):
+        cutoff = previous.get(day)
+        changed = set()
+        while cutoff and cursor < len(arrivals) and arrivals[cursor][0] <= cutoff:
+            _, key, event = arrivals[cursor]
+            available[key].append(event)
+            changed.add(key)
+            cursor += 1
+        for key in changed:
+            # Use the live rule, including its gates, weighting and deterministic tie-break.
+            qualified[key] = _worst_repeats({key: available[key]}).get(key[0])
+        selected = {}
+        for key, w in sorted(qualified.items()):
+            if not w:
+                continue
+            side = key[0]
+            if side not in selected or _rank(w) > _rank(selected[side]):
+                selected[side] = w
+        snapshot = {side: {k: w[k] for k in ("market", "relative", "dateCount", "medianCostPp")}
+                    for side, w in selected.items()} if cutoff else {}
+        rows.sort(key=lambda r: (r["symbol"], r["side"]))
+        for r in rows:
+            side = r["side"]
+            w = snapshot.get(side)
+            r["fired"] = bool(w and r.get("market") == w["market"] and r.get("relative") == w["relative"])
+            if r["fired"] and r.get("excess") is not None:
+                r["gainPp"] = -r["excess"] if side == "BUY" else r["excess"]
+            by_side[side].append(r)
+            if r.get("market"):
+                by_setup[(side, r["market"], r["relative"])].append(r)
+        timeline.append({"date": day, "knownThrough": cutoff, "selected": snapshot, "trades": rows})
+    scores = {key: _replay_score(rows) for key, rows in by_setup.items()}
+    triggered = [dict(side=side, market=regime, relative=strength, replay=stats)
+                 for (side, regime, strength), stats in sorted(scores.items()) if stats["fired"]]
+    return {"days": timeline, "bySide": {s: _replay_score(rows) for s, rows in by_side.items()},
+            "triggeredPatterns": triggered}, scores
+
+
+def build_decision_replay(stocks, prices, as_of, *, observed_at=None):
+    """Replay symbol/side decisions across accounts. observed_at timestamps the input price snapshot."""
     market = prices.get("SPY") or {}
-    # A missing SPY quote must not silently shorten the measurement window.
     index_closes = prices.get("^GSPC") or {}
-    days = sorted(d for d in market.keys() | index_closes.keys()
-                  if d <= as_of and (_close(market, d) or _close(index_closes, d)))
+    close_as_of = _last_close(as_of, observed_at)
+    days = []
+    # Use scheduled sessions so a hole in both quote series cannot move an endpoint.
+    first = min(market.keys() | index_closes.keys(), default=as_of)
+    day = dt.date.fromisoformat(first)
+    last = dt.date.fromisoformat(as_of)
+    while day <= last:
+        if market_session(day)["open"]:
+            days.append(day.isoformat())
+        day += dt.timedelta(days=1)
     index = {day: i for i, day in enumerate(days)}
-    groups = defaultdict(list)
+    previous = {day: days[i - 1] for i, day in enumerate(days) if i and days[i - 1] <= close_as_of}
+    groups, journal = defaultdict(list), defaultdict(list)
     current = {}
     counts = {"decisions": 0, "classified": 0, "twoSided": 0, "missingContext": 0,
               "matured": 0, "missingExit": 0, "waiting": 0}
@@ -92,8 +181,8 @@ def build_decision_replay(stocks, prices, as_of):
         if symbol == "SPY":
             continue
         quotes = prices.get(symbol) or {}
-        if (stock.get("held") or stock.get("txns")) and days and days[-1] == as_of:
-            current[symbol] = _context(quotes, market, days, len(days) - 1)
+        if (stock.get("held") or stock.get("txns")) and close_as_of in index:
+            current[symbol] = _context(quotes, market, days, index[close_as_of])
         days_traded = defaultdict(set)
         for trade in stock.get("txns", []):
             side, date = trade.get("side"), trade.get("date")
@@ -101,31 +190,38 @@ def build_decision_replay(stocks, prices, as_of):
                 days_traded[date].add(side)
         for date, sides in days_traded.items():
             counts["decisions"] += 1
-            if len(sides) != 1:
-                counts["twoSided"] += 1
-                continue
+            mixed = len(sides) > 1
             i = index.get(date)
-            context = _context(quotes, market, days, i - 1) if i is not None else None
-            if context is None:
-                counts["missingContext"] += 1
-                continue
-            side = next(iter(sides))
-            group = (side, context["market"], context["relative"])
+            context = _context(quotes, market, days, i - 1) if date in previous else None
             event = {"date": date, "symbol": symbol, "excess": None, "exit": None}
-            groups[group].append(event)
-            counts["classified"] += 1
-            if i + 5 >= len(days):
-                counts["waiting"] += 1
-                continue
-            end = days[i + 5]
-            stock_move = _change(quotes, date, end)
-            market_move = _change(market, date, end)
-            if stock_move is None or market_move is None:
-                counts["missingExit"] += 1
-                continue
-            event.update(exit=end, stock5=round(stock_move, 3), spy5=round(market_move, 3),
-                         excess=round(stock_move - market_move, 3))
-            counts["matured"] += 1
+            outcome = "pending"
+            if i is None:
+                outcome = "missing"
+            elif i + 5 < len(days) and days[i + 5] <= close_as_of:
+                end = days[i + 5]
+                stock_move = _change(quotes, date, end)
+                market_move = _change(market, date, end)
+                outcome = "missing"
+                if stock_move is not None and market_move is not None:
+                    event.update(exit=end, stock5=round(stock_move, 3), spy5=round(market_move, 3),
+                                 excess=round(stock_move - market_move, 3))
+                    outcome = "measured"
+            for side in sides:
+                row = dict(event, side=side, outcome=outcome)
+                if context:
+                    row.update(market=context["market"], relative=context["relative"])
+                if mixed:
+                    row["twoSided"] = True
+                journal[date].append(row)
+            if mixed:
+                counts["twoSided"] += 1
+            elif context is None:
+                counts["missingContext"] += 1
+            else:
+                side = next(iter(sides))
+                groups[(side, context["market"], context["relative"])].append(event)
+                counts["classified"] += 1
+                counts[{"pending": "waiting", "missing": "missingExit", "measured": "matured"}[outcome]] += 1
 
     patterns = []
     for (side, regime, relative), events in groups.items():
@@ -141,12 +237,17 @@ def build_decision_replay(stocks, prices, as_of):
                          "medianExcess": round(median(values), 2) if len(values) >= 3 else None,
                          "examples": events[:3]})
     patterns.sort(key=lambda p: (-p["dates"], -p["count"], p["side"], p["market"], p["relative"]))
-    day = dt.date.fromisoformat(as_of)
+    replay, scores = _walk_forward(groups, journal, previous)
+    warnings = _worst_repeats(groups)
+    for side, w in warnings.items():
+        w["replay"] = scores[side, w["market"], w["relative"]]
+    day = dt.date.fromisoformat(close_as_of)
     session = market_session(day)
     next_day = day + dt.timedelta(days=1)
     while not (following := market_session(next_day))["open"]:
         next_day += dt.timedelta(days=1)
     return {"warningFrom": session.get("closeAt"), "warningUntil": following["closeAt"],
-            "asOf": as_of, "benchmark": "SPY", "benchmarkAsOf": max((d for d in days if _close(market, d)), default=None),
+            "asOf": close_as_of, "inputAsOf": as_of, "benchmark": "SPY",
+            "benchmarkAsOf": max((d for d in days if d <= close_as_of and _close(market, d)), default=None),
             "counts": counts, "current": current, "patterns": patterns,
-            "warningRule": WARNING_RULE.copy(), "worstRepeats": _worst_repeats(groups)}
+            "warningRule": WARNING_RULE.copy(), "worstRepeats": warnings, "walkForward": replay}

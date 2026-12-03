@@ -1,12 +1,13 @@
 import datetime as dt
 
 from scripts.decision_replay import build_decision_replay
+from scripts.us_equity_sessions import market_session
 
 
 def fixture():
     start = dt.date(2025, 1, 1)
     days = [(start + dt.timedelta(days=i)).isoformat() for i in range(60)
-            if (start + dt.timedelta(days=i)).weekday() < 5]
+            if market_session(start + dt.timedelta(days=i))["open"]]
     prices = {symbol: {d: 100.0 for d in days} for symbol in ('ABC', 'XYZ', 'SPY', '^GSPC')}
     return days, prices
 
@@ -107,3 +108,84 @@ def test_closed_holding_can_be_reviewed_for_reentry_and_warning_expires_at_next_
     assert model['current']['ABC']['through'] == cutoff
     assert model['warningFrom'] == '2026-11-25T16:00-05:00'
     assert model['warningUntil'] == '2026-11-27T13:00-05:00'
+
+
+def test_walk_forward_waits_for_exit_close_freezes_same_day_and_reselects():
+    from scripts.decision_replay import _walk_forward
+
+    start = dt.date(2025, 3, 3)
+    def dates(i):
+        day = start + dt.timedelta(weeks=i)
+        return day.isoformat(), (day + dt.timedelta(days=4)).isoformat()
+    def sample(i, value, symbol='A'):
+        day, end = dates(i)
+        return dict(date=day, exit=end, symbol=symbol, excess=value)
+    # The eighth outcome becomes known after the close on Friday. A Friday order
+    # cannot use it. The following Monday's buys and sells share the same snapshot.
+    buy = ('BUY', 'up', 'leading')
+    sell = ('SELL', 'up', 'leading')
+    alt = ('BUY', 'flat', 'lagging')
+    groups = {buy: [sample(i, -2) for i in range(8)], sell: [sample(i, 3) for i in range(8)],
+              alt: [sample(i+1, -4) for i in range(8)]}
+    fri, mon, later = dates(7)[1], dates(8)[0], dates(9)[0]
+    def row(day, sym, side, outcome, value):
+        return dict(date=day, symbol=sym, side=side, market='up', relative='leading', outcome=outcome, excess=value)
+    journal = {fri: [row(fri, 'A', 'BUY', 'measured', -2)],
+               mon: [row(mon, 'B', 'BUY', 'pending', None), row(mon, 'A', 'BUY', 'measured', -5),
+                     row(mon, 'C', 'SELL', 'measured', -5), row(mon, 'D', 'SELL', 'missing', None)],
+               later: [row(later, 'A', 'BUY', 'measured', -12)]}
+    previous = {day: (dt.date.fromisoformat(day)-dt.timedelta(days=3 if day!=fri else 1)).isoformat()
+                for day in journal}
+    replay, scores = _walk_forward(groups, journal, previous)
+    first, second, third = replay['days']
+    assert first['selected'] == {} and not first['trades'][0]['fired']
+    assert second['selected']['BUY']['dateCount'] == 8
+    assert [r['symbol'] for r in second['trades']] == ['A','B','C','D']
+    assert all(r['fired'] for r in second['trades'])
+    assert third['selected']['BUY']['market'] == 'flat' and not third['trades'][0]['fired']
+    assert scores[buy]['helped'] == scores[buy]['pending'] == 1 and scores[buy]['medianGainPp'] == 5
+    assert scores[sell]['hurt'] == scores[sell]['missing'] == 1 and scores[sell]['medianGainPp'] == -5
+
+
+def test_replay_prefix_is_invariant_to_future_prices_and_checks_both_observed_sides():
+    start = dt.date(2026, 2, 2)
+    days = [(start + dt.timedelta(days=i)).isoformat() for i in range(145)
+            if market_session(start + dt.timedelta(days=i))['open']]
+    prices = {s: {day: 100.0 for day in days} for s in ('SPY', 'ABC')}
+    entries = list(range(21, 79, 7))
+    # Use a unique stock per training observation to retain identical pre-trade setups.
+    stocks = []
+    for j,i in enumerate(entries):
+        sym = 'T'+str(j)
+        prices[sym] = dict(prices['SPY'])
+        prices[sym][days[i+5]] = 98
+        stocks.append(stock(sym, [(days[i], 'BUY', 'TRADE')]))
+    mixed = stock('ABC', [(days[85], 'BUY', 'TRADE'), (days[85], 'SELL', 'TRADE')])
+    stocks.append(mixed)
+    prices['ABC'][days[90]]=130
+    end=build_decision_replay(stocks, prices, days[93])
+    prefix=build_decision_replay(list(reversed(stocks)), prices, days[85])
+    def decisions(model):
+        return [(d['knownThrough'],d['selected'],[(r['symbol'],r['side'],r['fired']) for r in d['trades']])
+                for d in model['walkForward']['days']]
+    assert decisions(prefix)==decisions(end)
+    buy,sell=end['walkForward']['days'][-1]['trades']
+    assert buy['twoSided'] and buy['fired'] and buy['gainPp']==-30 and not sell['fired']
+    assert prefix['walkForward']['days'][-1]['trades'][0]['outcome']=='pending'
+    assert end['counts']['twoSided']==1 and end['worstRepeats']['BUY']['measuredCount']==len(entries)
+
+
+def test_unfinished_close_and_missing_benchmark_sessions_never_shift_outcomes():
+    days,prices=fixture()
+    trade=stock('ABC',[(days[25],'BUY','TRADE')])
+    # Both reference quotes are missing on an intermediate open session.
+    for sym in ('SPY','^GSPC'):
+        del prices[sym][days[27]]
+    prices['ABC'][days[30]]=120
+    prices['ABC'][days[31]]=160
+    intraday=build_decision_replay([trade],prices,days[30],observed_at=days[30]+'T13:00:00-05:00')
+    assert intraday['asOf']==days[29] and intraday['counts']['waiting']==1
+    assert intraday['current']['ABC']['through']==days[29]
+    final=build_decision_replay([trade],prices,days[31])
+    r=final['walkForward']['days'][0]['trades'][0]
+    assert r['exit']==days[30] and r['excess']==20
