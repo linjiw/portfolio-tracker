@@ -5,6 +5,7 @@ from math import isfinite
 from statistics import fmean, median
 
 from scripts.us_equity_sessions import ET, market_session
+from scripts.warning_validation import apply_later_test
 
 
 # Rank five-session opportunity cost only after repeated adverse trade dates.
@@ -78,8 +79,8 @@ def _context(series, market, days, i):
     relative = stock - index
     regime = "up" if broad >= 2 else "down" if broad <= -2 else "flat"
     strength = "leading" if relative >= 3 else "lagging" if relative <= -3 else "inline"
-    return {"through": end, "market20": round(broad, 2), "stock5": round(stock, 2),
-            "market5": round(index, 2), "excess5": round(relative, 2), "market": regime, "relative": strength}
+    return {"through": end, "laggedSPY": relative < 0, "market20": round(broad, 6), "stock5": round(stock, 6),
+            "market5": round(index, 6), "excess5": round(relative, 6), "market": regime, "relative": strength}
 
 
 def _last_close(as_of, observed_at):
@@ -203,20 +204,24 @@ def _filter_replay(replay, warnings, close_as_of):
     # The next proposal can use all outcomes already available at the saved close,
     # including ones that matured after the last historical trade.
     advance(close_as_of)
+    for w in [*warnings.values(), *replay["triggeredPatterns"]]:
+        w["priorTest"] = tests.get((w["side"], w["market"], w["relative"]), empty)
+    replay["displayRule"] = {"minCompletedDates": MIN_TEST_DATES}
+    _summarize_displayed(replay, warnings, rows)
+
+
+def _summarize_displayed(replay, warnings, rows):
     by_setup = defaultdict(list)
     for r in rows:
         by_setup[(r["side"], r.get("market"), r.get("relative"))].append(r)
     for w in [*warnings.values(), *replay["triggeredPatterns"]]:
-        key = (w["side"], w["market"], w["relative"])
-        w["priorTest"] = tests.get(key, empty)
-        w["shownReplay"] = _replay_score(by_setup[key], "shown")
-    replay["displayRule"] = {"minCompletedDates": MIN_TEST_DATES}
+        w["shownReplay"] = _replay_score(by_setup[w["side"], w["market"], w["relative"]], "shown")
     replay["shownTotal"] = _replay_score(rows, "shown")
     replay["shownBySide"] = {side: _replay_score([r for r in rows if r["side"] == side], "shown")
                              for side in replay["bySide"]}
 
 
-def build_decision_replay(stocks, prices, as_of, *, observed_at=None):
+def build_decision_replay(stocks, prices, as_of, *, observed_at=None, cohort_as_of=None):
     """Replay symbol/side decisions across accounts. observed_at timestamps the input price snapshot."""
     market = prices.get("SPY") or {}
     index_closes = prices.get("^GSPC") or {}
@@ -269,7 +274,7 @@ def build_decision_replay(stocks, prices, as_of, *, observed_at=None):
             for side in sides:
                 row = dict(event, side=side, outcome=outcome)
                 if context:
-                    row.update(market=context["market"], relative=context["relative"])
+                    row.update(market=context["market"], relative=context["relative"], before=context)
                 if mixed:
                     row["twoSided"] = True
                 journal[date].append(row)
@@ -302,6 +307,14 @@ def build_decision_replay(stocks, prices, as_of, *, observed_at=None):
     for side, w in warnings.items():
         w["replay"] = scores[side, w["market"], w["relative"]]
     _filter_replay(replay, warnings, close_as_of)
+    replay["screenedTotal"] = replay["shownTotal"]
+    replay["screenedBySide"] = replay["shownBySide"]
+    apply_later_test(replay, warnings, close_as_of, min(cohort_as_of or close_as_of, close_as_of), MIN_TEST_DATES)
+    rows = [r for d in replay["days"] for r in d["trades"]]
+    _summarize_displayed(replay, warnings, rows)
+    for r in rows:
+        if not r["screened"]:
+            r.pop("before", None)
     day = dt.date.fromisoformat(close_as_of)
     session = market_session(day)
     next_day = day + dt.timedelta(days=1)
